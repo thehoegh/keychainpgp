@@ -81,7 +81,7 @@ pub fn export_key_bundle(
 
     // Split into QR-sized parts with fountain parity codes
     let part_size = qr_part_size.unwrap_or(200) as usize;
-    let parts = keychainpgp_keys::sync::split_for_qr_with_size(&encrypted, part_size);
+    let parts = keychainpgp_keys::sync::split_for_qr_with_size(&encrypted, part_size)?;
 
     // First QR code: passphrase (so the scanner can auto-fill it)
     let pass_qr_data = format!("KCPGP-PASS:{passphrase}");

@@ -77,6 +77,44 @@ impl Keyring {
         self.storage.insert(&record)
     }
 
+    /// Mark an existing public key as an own key. Does not write secret material.
+    pub fn mark_own_key(
+        &self,
+        fingerprint: &str,
+        pgp_data: &[u8],
+        trust_level: i32,
+    ) -> Result<bool> {
+        self.storage
+            .promote_own_key(fingerprint, pgp_data, trust_level)
+    }
+
+    /// Store secret material for a public key that is already in the keyring.
+    ///
+    /// The database row is updated in place. An existing own key is left unchanged.
+    pub fn promote_own_key(
+        &self,
+        fingerprint: &str,
+        secret_key: &[u8],
+        pgp_data: &[u8],
+        trust_level: i32,
+    ) -> Result<bool> {
+        if self
+            .storage
+            .get(fingerprint)?
+            .is_some_and(|record| record.is_own_key)
+        {
+            return Ok(false);
+        }
+        self.credentials.store_secret_key(fingerprint, secret_key)?;
+        let promoted = self
+            .storage
+            .promote_own_key(fingerprint, pgp_data, trust_level)?;
+        if !promoted {
+            self.credentials.delete_secret_key(fingerprint)?;
+        }
+        Ok(promoted)
+    }
+
     /// Get a key record by fingerprint.
     pub fn get_key(&self, fingerprint: &str) -> Result<Option<KeyRecord>> {
         self.storage.get(fingerprint)
@@ -93,10 +131,11 @@ impl Keyring {
     }
 
     /// Delete a key from the keyring (both public and private if present).
+    ///
+    /// The secret file is removed first. If that removal fails, the database
+    /// row stays so the secret is not left behind without a record.
     pub fn delete_key(&self, fingerprint: &str) -> Result<bool> {
-        // Try to delete private key (ignore errors if not present)
-        let _ = self.credentials.delete_secret_key(fingerprint);
-
+        self.credentials.delete_secret_key(fingerprint)?;
         self.storage.delete(fingerprint)
     }
 

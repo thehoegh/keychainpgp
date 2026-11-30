@@ -34,7 +34,8 @@ secrecy = { version = "0.10", features = ["serde"] }
 
 # Storage
 rusqlite = { version = "0.41", features = ["bundled"] }
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+base64 = "0.22"
 directories = "6"
 
 # Clipboard
