@@ -13,6 +13,8 @@ mod tray;
 use std::sync::atomic::Ordering;
 
 use tauri::Manager;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[cfg(desktop)]
 fn create_builder() -> tauri::Builder<tauri::Wry> {
@@ -24,13 +26,12 @@ fn create_builder() -> tauri::Builder<tauri::Wry> {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_os::init())
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if let Some(app_state) = window.try_state::<state::AppState>() {
-                    if app_state.close_to_tray.load(Ordering::Relaxed) {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    }
-                }
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && let Some(app_state) = window.try_state::<state::AppState>()
+                && app_state.close_to_tray.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -48,6 +49,7 @@ fn create_builder() -> tauri::Builder<tauri::Wry> {
             commands::clipboard::read_clipboard,
             commands::clipboard::write_clipboard,
             commands::clipboard::clear_clipboard,
+            commands::clipboard::schedule_clipboard_clear,
             // Shared key commands
             commands::keys::generate_key_pair,
             commands::keys::list_keys,
@@ -134,6 +136,7 @@ fn create_builder() -> tauri::Builder<tauri::Wry> {
             commands::clipboard_mobile::read_clipboard,
             commands::clipboard_mobile::write_clipboard,
             commands::clipboard_mobile::clear_clipboard,
+            commands::clipboard_mobile::schedule_clipboard_clear,
             // OPSEC commands
             commands::opsec::enable_opsec_mode,
             commands::opsec::disable_opsec_mode,
@@ -229,15 +232,15 @@ pub fn run() {
 
             // Apply OPSEC window title if active (desktop only)
             #[cfg(desktop)]
-            if let Some(ref settings) = opsec_settings {
-                if let Some(window) = app.get_webview_window("main") {
-                    let title = if settings.opsec_window_title.is_empty() {
-                        "Notes"
-                    } else {
-                        &settings.opsec_window_title
-                    };
-                    let _ = window.set_title(title);
-                }
+            if let Some(ref settings) = opsec_settings
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let title = if settings.opsec_window_title.is_empty() {
+                    "Notes"
+                } else {
+                    &settings.opsec_window_title
+                };
+                let _ = window.set_title(title);
             }
 
             // Set up system tray with locale-aware labels (desktop only)
@@ -250,28 +253,27 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building KeychainPGP")
         .run(|app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event {
-                if let Some(app_state) = app.try_state::<state::AppState>() {
-                    if app_state.opsec_mode.load(Ordering::SeqCst) {
-                        // Zeroize all in-memory secret keys (force access even if mutex is poisoned)
-                        app_state
-                            .opsec_secret_keys
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clear();
-                        // Clear passphrase cache
-                        app_state
-                            .passphrase_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clear_all();
-                        // Clear clipboard (desktop only)
-                        #[cfg(desktop)]
-                        {
-                            let _ = keychainpgp_clipboard::clear::clear_clipboard();
-                        }
-                        tracing::info!("OPSEC session cleanup completed");
+            if let tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit = event
+                && let Some(app_state) = app.try_state::<state::AppState>()
+            {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                app_state.clear_armed_clipboard();
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if app_state.take_clipboard_clear() {
+                    let _ = app.clipboard().write_text(String::new());
+                }
+                if app_state.opsec_mode.load(Ordering::SeqCst) {
+                    app_state.clear_session_secrets();
+                    app_state
+                        .passphrase_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_all();
+                    #[cfg(desktop)]
+                    {
+                        let _ = keychainpgp_clipboard::clear::clear_clipboard();
                     }
+                    tracing::info!("OPSEC session cleanup completed");
                 }
             }
         });
@@ -289,10 +291,11 @@ mod tests {
         let mut commands = HashSet::new();
         for line in block.lines() {
             let trimmed = line.trim().trim_end_matches(',');
-            if let Some(rest) = trimmed.strip_prefix("commands::") {
-                if !rest.is_empty() && !rest.starts_with("//") {
-                    commands.insert(rest.to_string());
-                }
+            if let Some(rest) = trimmed.strip_prefix("commands::")
+                && !rest.is_empty()
+                && !rest.starts_with("//")
+            {
+                commands.insert(rest.to_string());
             }
         }
         commands
@@ -356,6 +359,7 @@ mod tests {
             "clipboard::read_clipboard",
             "clipboard::write_clipboard",
             "clipboard::clear_clipboard",
+            "clipboard::schedule_clipboard_clear",
         ]
         .into();
 
@@ -363,6 +367,7 @@ mod tests {
             "clipboard_mobile::read_clipboard",
             "clipboard_mobile::write_clipboard",
             "clipboard_mobile::clear_clipboard",
+            "clipboard_mobile::schedule_clipboard_clear",
         ]
         .into();
 

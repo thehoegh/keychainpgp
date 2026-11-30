@@ -9,7 +9,8 @@ use tauri::{AppHandle, State};
 use keychainpgp_core::CryptoEngine;
 use keychainpgp_core::types::{KeyGenOptions, TrustLevel, UserId};
 use keychainpgp_keys::network::keyserver::{
-    KeyserverMatch, keyserver_fetch, keyserver_search as ks_search, validate_keyserver_url,
+    KeyserverMatch, keyserver_fetch, keyserver_search as ks_search, parse_keyserver_urls,
+    validate_keyserver_url,
 };
 use keychainpgp_keys::storage::KeyRecord;
 use secrecy::{ExposeSecret, SecretBox};
@@ -124,6 +125,15 @@ pub fn generate_key_pair(
     email: String,
     passphrase: Option<String>,
 ) -> Result<KeyInfo, String> {
+    generate_key_pair_with_state(&state, name, email, passphrase)
+}
+
+fn generate_key_pair_with_state(
+    state: &AppState,
+    name: String,
+    email: String,
+    passphrase: Option<String>,
+) -> Result<KeyInfo, String> {
     // Input validation
     if name.is_empty() || name.len() > 256 {
         return Err("Name must be between 1 and 256 characters".into());
@@ -169,28 +179,21 @@ pub fn generate_key_pair(
         .map_err(|e| format!("Internal error: {e}"))?;
 
     if state.opsec_mode.load(Ordering::SeqCst) {
-        // OPSEC mode: store secret key in RAM only, public key in DB
         keyring
             .import_public_key(record.clone())
             .map_err(|e| format!("Failed to store key: {e}"))?;
-        let mut opsec_keys = state
-            .opsec_secret_keys
-            .lock()
-            .map_err(|e| format!("Internal error: {e}"))?;
-        opsec_keys.insert(
-            record.fingerprint.clone(),
-            zeroize::Zeroizing::new(key_pair.secret_key.expose_secret().clone()),
-        );
+        drop(keyring);
+        state.remember_secret(&record.fingerprint, key_pair.secret_key.expose_secret())?;
+        if !key_pair.revocation_cert.is_empty() {
+            state.remember_revocation(&record.fingerprint, &key_pair.revocation_cert)?;
+        }
     } else {
         keyring
             .store_generated_key(record.clone(), key_pair.secret_key.expose_secret())
             .map_err(|e| format!("Failed to store key: {e}"))?;
-    }
-
-    // Store revocation certificate
-    if !key_pair.revocation_cert.is_empty() {
-        if let Err(e) =
-            keyring.store_revocation_cert(&record.fingerprint, &key_pair.revocation_cert)
+        if !key_pair.revocation_cert.is_empty()
+            && let Err(e) =
+                keyring.store_revocation_cert(&record.fingerprint, &key_pair.revocation_cert)
         {
             tracing::warn!("failed to store revocation certificate: {e}");
         }
@@ -253,31 +256,29 @@ fn import_key_with_state(state: &AppState, key_data: String) -> Result<KeyInfo, 
         .lock()
         .map_err(|e| format!("Internal error: {e}"))?;
 
-    // Check if key already exists to avoid UNIQUE constraint error
-    if keyring
+    if let Some(existing) = keyring
         .get_key(&record.fingerprint)
         .map_err(|e| e.to_string())?
-        .is_some()
     {
-        return Err(format!(
-            "Key already exists in keyring: {}",
-            record.fingerprint
-        ));
+        return merge_imported_key(
+            state,
+            &keyring,
+            &existing,
+            &record.pgp_data,
+            material.secret_key.as_deref(),
+            record.trust_level,
+        );
     }
 
     if has_secret && state.opsec_mode.load(Ordering::SeqCst) {
-        // OPSEC mode: store secret key in RAM only, public key in DB
         let secret = material
             .secret_key
             .ok_or_else(|| "Secret key missing after import".to_string())?;
         keyring
             .import_public_key(record.clone())
             .map_err(|e| format!("Failed to import key: {e}"))?;
-        let mut opsec_keys = state
-            .opsec_secret_keys
-            .lock()
-            .map_err(|e| format!("Internal error: {e}"))?;
-        opsec_keys.insert(record.fingerprint.clone(), zeroize::Zeroizing::new(secret));
+        drop(keyring);
+        state.remember_secret(&record.fingerprint, &secret)?;
     } else if let Some(secret) = material.secret_key {
         keyring
             .store_generated_key(record.clone(), &secret)
@@ -289,6 +290,78 @@ fn import_key_with_state(state: &AppState, key_data: String) -> Result<KeyInfo, 
     }
 
     Ok(KeyInfo::from(record))
+}
+
+fn trust_level_from_i32(level: i32) -> TrustLevel {
+    match level {
+        2.. => TrustLevel::Verified,
+        1 => TrustLevel::Unverified,
+        _ => TrustLevel::Unknown,
+    }
+}
+
+/// Merge `incoming_public` into an existing key.
+///
+/// Trust is never lowered and an existing own-key secret is left in place.
+/// A public key can gain secret material from `incoming_secret`.
+pub(crate) fn merge_imported_key(
+    state: &AppState,
+    keyring: &keychainpgp_keys::Keyring,
+    existing: &KeyRecord,
+    incoming_public: &[u8],
+    incoming_secret: Option<&[u8]>,
+    incoming_trust: i32,
+) -> Result<KeyInfo, String> {
+    let merged = state
+        .engine
+        .merge_public_keys(&existing.pgp_data, incoming_public)
+        .map_err(|e| format!("Failed to merge certificate: {e}"))?;
+    let merged_info = state
+        .engine
+        .inspect_key(&merged)
+        .map_err(|e| format!("Failed to inspect merged certificate: {e}"))?;
+    keyring
+        .update_pgp_data(&existing.fingerprint, &merged)
+        .map_err(|e| format!("Failed to update key: {e}"))?;
+
+    let trust = existing.trust_level.max(incoming_trust).clamp(0, 2);
+    if trust > existing.trust_level {
+        keyring
+            .set_trust(&existing.fingerprint, trust_level_from_i32(trust))
+            .map_err(|e| format!("Failed to update trust: {e}"))?;
+    }
+    if existing.is_revoked || merged_info.is_revoked {
+        keyring
+            .set_revoked(&existing.fingerprint, true)
+            .map_err(|e| format!("Failed to update revocation: {e}"))?;
+    }
+
+    let secret = incoming_secret.filter(|secret| {
+        !existing.is_own_key
+            && state.engine.inspect_key(secret).ok().is_some_and(|info| {
+                info.fingerprint
+                    .0
+                    .eq_ignore_ascii_case(&existing.fingerprint)
+            })
+    });
+    if let Some(secret) = secret {
+        if state.opsec_mode.load(Ordering::SeqCst) {
+            state.remember_secret(&existing.fingerprint, secret)?;
+            keyring
+                .mark_own_key(&existing.fingerprint, &merged, trust)
+                .map_err(|e| format!("Failed to update key: {e}"))?;
+        } else {
+            keyring
+                .promote_own_key(&existing.fingerprint, secret, &merged, trust)
+                .map_err(|e| format!("Failed to store key: {e}"))?;
+        }
+    }
+
+    let updated = keyring
+        .get_key(&existing.fingerprint)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_else(|| existing.clone());
+    Ok(KeyInfo::from(updated))
 }
 
 /// ASCII-armored public key for `pgp_data`, without any private key block.
@@ -531,97 +604,62 @@ pub fn generate_qr_svg(data: String) -> Result<String, String> {
     Ok(svg)
 }
 
+/// A WKD lookup: the key to show, and the public certificate to import.
+///
+/// Import uses `public_key` so the address is not fetched a second time.
+#[derive(Debug, Clone, Serialize)]
+pub struct WkdLookup {
+    pub key: KeyInfo,
+    pub public_key: String,
+}
+
 /// Look up a key via WKD (Web Key Directory) by email address.
 #[tauri::command]
 pub async fn wkd_lookup(
     app: AppHandle,
     state: State<'_, AppState>,
     email: String,
-) -> Result<Option<KeyInfo>, String> {
+) -> Result<WkdLookup, String> {
     let proxy = get_proxy_url(&app, &state)?;
-    let key_bytes = keychainpgp_keys::network::wkd::wkd_lookup(&email, proxy.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-
+    let key_bytes = keychainpgp_keys::network::wkd::wkd_lookup(&email, proxy.as_deref()).await?;
+    let public_key =
+        String::from_utf8(key_bytes).map_err(|e| format!("Invalid key data from WKD: {e}"))?;
     let cert_info = state
         .engine
-        .inspect_key(&key_bytes)
+        .inspect_key(public_key.as_bytes())
         .map_err(|e| format!("Invalid key data from WKD: {e}"))?;
 
-    let name = cert_info.name().map(String::from);
-    let email_val = cert_info.email().map(String::from);
-    let fp = cert_info.fingerprint.0.clone();
-
-    Ok(Some(KeyInfo {
-        fingerprint: fp,
-        name,
-        email: email_val,
-        algorithm: cert_info.algorithm.to_string(),
-        created_at: cert_info.created_at,
-        expires_at: cert_info.expires_at,
-        trust_level: 0,
-        is_own_key: false,
-        is_revoked: cert_info.is_revoked,
-        alias: None,
-    }))
+    Ok(WkdLookup {
+        key: KeyInfo {
+            fingerprint: cert_info.fingerprint.0.clone(),
+            name: cert_info.name().map(String::from),
+            email: cert_info.email().map(String::from),
+            algorithm: cert_info.algorithm.to_string(),
+            created_at: cert_info.created_at,
+            expires_at: cert_info.expires_at,
+            trust_level: 0,
+            is_own_key: false,
+            is_revoked: cert_info.is_revoked,
+            alias: None,
+        },
+        public_key,
+    })
 }
 
-/// Fetch a key via WKD and import it into the keyring.
+/// Import a certificate already fetched by [`wkd_lookup`].
+///
+/// The bytes are checked against `email` again. This command does not fetch.
 #[tauri::command]
-pub async fn wkd_fetch_and_import(
-    app: AppHandle,
+pub fn wkd_fetch_and_import(
     state: State<'_, AppState>,
     email: String,
+    public_key: String,
 ) -> Result<KeyInfo, String> {
-    let proxy = get_proxy_url(&app, &state)?;
-    let key_bytes = keychainpgp_keys::network::wkd::wkd_lookup(&email, proxy.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let pgp_data = public_key_armored(&state, &key_bytes)?.into_bytes();
-    let cert_info = state
-        .engine
-        .inspect_key(&pgp_data)
-        .map_err(|e| format!("Invalid key data from WKD: {e}"))?;
-
-    let name = cert_info.name().map(String::from);
-    let email_val = cert_info.email().map(String::from);
-
-    let record = KeyRecord {
-        fingerprint: cert_info.fingerprint.0.clone(),
-        name,
-        email: email_val,
-        algorithm: cert_info.algorithm.to_string(),
-        created_at: cert_info.created_at,
-        expires_at: cert_info.expires_at,
-        trust_level: 1,
-        is_own_key: false,
-        is_revoked: cert_info.is_revoked,
-        alias: None,
-        pgp_data,
-    };
-
-    let keyring = state
-        .keyring
-        .lock()
-        .map_err(|e| format!("Internal error: {e}"))?;
-
-    if keyring
-        .get_key(&record.fingerprint)
-        .map_err(|e| e.to_string())?
-        .is_some()
-    {
-        return Err(format!(
-            "Key already exists in keyring: {}",
-            record.fingerprint
-        ));
-    }
-
-    keyring
-        .import_public_key(record.clone())
-        .map_err(|e| e.to_string())?;
-
-    Ok(KeyInfo::from(record))
+    let checked =
+        keychainpgp_keys::network::wkd::require_wkd_identity(public_key.as_bytes(), &email)?;
+    let public_key =
+        String::from_utf8(checked).map_err(|e| format!("Invalid key data from WKD: {e}"))?;
+    import_key(state, public_key)
 }
 
 /// Search for keys on one or more keyservers.
@@ -645,25 +683,7 @@ pub async fn keyserver_search(
             )
         }
     });
-    let urls: Vec<String> = url_string
-        .split(',')
-        .map(|s| {
-            let mut s = s.trim().to_string();
-            if !s.is_empty() && !s.contains("://") {
-                s = format!("https://{s}");
-            }
-            s
-        })
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if urls.is_empty() {
-        return Err("No keyservers configured".into());
-    }
-
-    for url in &urls {
-        validate_keyserver_url(url)?;
-    }
+    let urls = parse_keyserver_urls(&url_string)?;
 
     let proxy = get_proxy_url(&app, &state)?;
     let query_clone = query.clone();
@@ -782,17 +802,12 @@ pub async fn fetch_and_import_key(
     fingerprint: String,
     keyserver_url: String,
 ) -> Result<KeyInfo, String> {
-    let urls: Vec<&str> = keyserver_url
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let urls = parse_keyserver_urls(&keyserver_url)?;
     let proxy = get_proxy_url(&app, &state)?;
 
     let mut last_error = String::new();
     for url in urls {
-        validate_keyserver_url(url)?;
-        match keyserver_fetch(&fingerprint, url, proxy.as_deref()).await {
+        match keyserver_fetch(&fingerprint, &url, proxy.as_deref()).await {
             Ok(key_data) => {
                 verify_fetched_key(&state, &key_data, &fingerprint)?;
                 // Keyservers publish public keys. Drop a trailing private key
@@ -821,16 +836,7 @@ pub async fn keyserver_upload(
 ) -> Result<String, String> {
     let settings = super::settings::get_settings_internal(&app, &state);
     let url_string = keyserver_url.unwrap_or_else(|| settings.keyserver_url.clone());
-    let urls: Vec<String> = url_string
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if urls.is_empty() {
-        return Err("No keyservers configured".into());
-    }
-
+    let urls = parse_keyserver_urls(&url_string)?;
     let proxy = get_proxy_url(&app, &state)?;
 
     let key_data = {
@@ -870,13 +876,7 @@ pub async fn keyserver_upload(
 #[tauri::command]
 pub async fn test_proxy_connection(proxy_url: String) -> Result<String, String> {
     validate_proxy_url(&proxy_url)?;
-    let proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        .no_proxy()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("Failed to create client: {e}"))?;
+    let client = keychainpgp_keys::network::build_http_client(10, Some(&proxy_url))?;
 
     client
         .get("https://keys.openpgp.org")
@@ -885,6 +885,25 @@ pub async fn test_proxy_connection(proxy_url: String) -> Result<String, String> 
         .map_err(|e| format!("Connection failed: {e}"))?;
 
     Ok("Proxy connection successful.".into())
+}
+
+/// Store an own key. During OPSEC the secret stays in the session map.
+pub(crate) fn store_own_secret(
+    state: &AppState,
+    keyring: &keychainpgp_keys::Keyring,
+    record: &KeyRecord,
+    secret: &[u8],
+) -> Result<(), String> {
+    if state.opsec_mode.load(Ordering::SeqCst) {
+        keyring
+            .import_public_key(record.clone())
+            .map_err(|e| format!("Failed to store key: {e}"))?;
+        state.remember_secret(&record.fingerprint, secret)
+    } else {
+        keyring
+            .store_generated_key(record.clone(), secret)
+            .map_err(|e| format!("Failed to store key: {e}"))
+    }
 }
 
 /// Result of importing an OpenKeychain backup.
@@ -949,11 +968,8 @@ pub fn import_backup(
                     alias: existing.alias.clone(),
                     pgp_data: public_bytes,
                 };
-                // Delete the public-only record and re-store with secret material
                 let _ = keyring.delete_key(&record.fingerprint);
-                keyring
-                    .store_generated_key(record.clone(), &secret_bytes)
-                    .map_err(|e| format!("Failed to upgrade key: {e}"))?;
+                store_own_secret(&state, &keyring, &record, &secret_bytes)?;
                 // Update the previously-added KeyInfo in imported_keys
                 if let Some(prev) = imported_keys
                     .iter_mut()
@@ -982,9 +998,7 @@ pub fn import_backup(
         };
 
         if is_own {
-            keyring
-                .store_generated_key(record.clone(), &secret_bytes)
-                .map_err(|e| format!("Failed to store key: {e}"))?;
+            store_own_secret(&state, &keyring, &record, &secret_bytes)?;
         } else {
             keyring
                 .import_public_key(record.clone())
@@ -1039,22 +1053,9 @@ pub fn export_private_key(
         return Err("Cannot export private key: this is not your own key".into());
     }
 
-    // Check OPSEC mode — secret key might be in RAM
-    let secret_key_bytes = if state.opsec_mode.load(Ordering::SeqCst) {
-        let opsec_keys = state
-            .opsec_secret_keys
-            .lock()
-            .map_err(|e| format!("Internal error: {e}"))?;
-        opsec_keys
-            .get(&fingerprint)
-            .map(|z| (**z).clone())
-            .ok_or_else(|| "Secret key not found in OPSEC session".to_string())?
-    } else {
-        let sk = keyring
-            .get_secret_key(&fingerprint)
-            .map_err(|e| format!("Failed to retrieve secret key: {e}"))?;
-        sk.expose_secret().clone()
-    };
+    drop(keyring);
+    let secret_key = state.secret_for(&fingerprint)?;
+    let secret_key_bytes = secret_key.expose_secret().clone();
 
     // Armor the secret key
     let armored = state
@@ -1062,7 +1063,11 @@ pub fn export_private_key(
         .armor_key(&secret_key_bytes)
         .map_err(|e| format!("Failed to armor private key: {e}"))?;
 
-    std::fs::write(&path, armored.as_bytes()).map_err(|e| format!("Failed to write file: {e}"))?;
+    keychainpgp_keys::credential::write_private_file(
+        std::path::Path::new(&path),
+        armored.as_bytes(),
+    )
+    .map_err(|e| format!("Failed to write file: {e}"))?;
 
     Ok(format!("Private key exported to {path}"))
 }
@@ -1079,18 +1084,9 @@ pub async fn publish_revocation_cert(
     state: State<'_, AppState>,
     fingerprint: String,
 ) -> Result<String, String> {
-    let rev_cert = {
-        let keyring = state
-            .keyring
-            .lock()
-            .map_err(|e| format!("Internal error: {e}"))?;
-        keyring
-            .get_revocation_cert(&fingerprint)
-            .map_err(|e| format!("Failed to get revocation certificate: {e}"))?
-            .ok_or_else(|| {
-                "No revocation certificate found for this key. Only keys generated by KeychainPGP have revocation certificates.".to_string()
-            })?
-    };
+    let rev_cert = state.revocation_cert(&fingerprint)?.ok_or_else(|| {
+        "No revocation certificate found for this key. Only keys generated by KeychainPGP have revocation certificates.".to_string()
+    })?;
 
     // Read keyserver URLs from settings (both verified and unverified)
     let settings = super::settings::get_settings_internal(&app, &state);
@@ -1102,36 +1098,47 @@ pub async fn publish_revocation_cert(
             settings.keyserver_url, settings.unverified_keyserver_url
         )
     };
-    let urls: Vec<String> = url_string
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    if urls.is_empty() {
-        return Err("No keyservers configured".into());
-    }
-    let proxy = get_proxy_url(&app, &state)?;
-
-    let (successes, failures) =
-        upload_to_keyservers_internal(&urls, &rev_cert, proxy.as_deref()).await;
-
-    if successes.is_empty() {
-        return Err(format!(
-            "Failed to publish revocation to any keyserver: {}",
-            failures.join("; ")
-        ));
-    }
-
-    // Mark as revoked locally ONLY IF at least one upload succeeded.
-    // Update local database: mark as revoked and update PGP data with revoked cert
     {
         let keyring = state
             .keyring
             .lock()
             .map_err(|e| format!("Internal error: {e}"))?;
-        let _ = keyring.set_revoked(&fingerprint, true);
-        let _ = keyring.update_pgp_data(&fingerprint, &rev_cert);
+        keyring
+            .set_revoked(&fingerprint, true)
+            .map_err(|e| format!("Failed to mark key revoked: {e}"))?;
+        keyring
+            .update_pgp_data(&fingerprint, &rev_cert)
+            .map_err(|e| format!("Failed to store revoked certificate: {e}"))?;
+    }
+
+    let urls = match parse_keyserver_urls(&url_string) {
+        Ok(urls) => urls,
+        Err(error) => {
+            return Ok(format!(
+                "Key marked revoked on this device. Upload failed: {error}"
+            ));
+        }
+    };
+    let proxy = match get_proxy_url(&app, &state) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            return Ok(format!(
+                "Key marked revoked on this device. Upload failed: {error}"
+            ));
+        }
+    };
+    let (successes, failures) =
+        upload_to_keyservers_internal(&urls, &rev_cert, proxy.as_deref()).await;
+
+    if successes.is_empty() {
+        return Ok(format!(
+            "Key marked revoked on this device. Upload failed: {}",
+            if failures.is_empty() {
+                "no keyserver accepted the certificate".to_string()
+            } else {
+                failures.join("; ")
+            }
+        ));
     }
 
     if failures.is_empty() {
@@ -1157,7 +1164,68 @@ mod tests {
     fn setup() -> (AppState, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::initialize_with_dir(tmp.path()).unwrap();
+        state.keyring.lock().unwrap().set_portable(true);
         (state, tmp)
+    }
+
+    #[test]
+    fn opsec_import_does_not_write_secret_or_revocation_files() {
+        let (state, tmp) = setup();
+        state.opsec_mode.store(true, Ordering::SeqCst);
+        let user_id = UserId::new("Session", "session@example.com");
+        let key_pair = state
+            .engine
+            .generate_key_pair(KeyGenOptions::new(user_id))
+            .unwrap();
+        let armored = String::from_utf8(key_pair.secret_key.expose_secret().clone()).unwrap();
+        import_key_with_state(&state, armored).unwrap();
+        let secrets = tmp.path().join("secrets");
+        let fingerprint = &key_pair.fingerprint.0;
+        assert!(!secrets.join(format!("{fingerprint}.key")).exists());
+        assert!(!secrets.join(format!("{fingerprint}.rev")).exists());
+        assert!(state.secret_for(fingerprint).is_ok());
+    }
+
+    #[test]
+    fn opsec_generate_keeps_the_revocation_certificate_in_memory() {
+        let (state, tmp) = setup();
+        state.opsec_mode.store(true, Ordering::SeqCst);
+        let info = generate_key_pair_with_state(
+            &state,
+            "Session".into(),
+            "generated@example.com".into(),
+            None,
+        )
+        .unwrap();
+        let secrets = tmp.path().join("secrets");
+        assert!(!secrets.join(format!("{}.key", info.fingerprint)).exists());
+        assert!(!secrets.join(format!("{}.rev", info.fingerprint)).exists());
+        assert!(state.revocation_cert(&info.fingerprint).unwrap().is_some());
+        assert!(state.secret_for(&info.fingerprint).is_ok());
+    }
+
+    #[test]
+    fn importing_an_existing_key_keeps_trust_alias_and_secret() {
+        let (state, tmp) = setup();
+        let key =
+            generate_key_pair_with_state(&state, "Owner".into(), "owner@example.com".into(), None)
+                .unwrap();
+        {
+            let keyring = state.keyring.lock().unwrap();
+            keyring.set_alias(&key.fingerprint, Some("desk")).unwrap();
+        }
+        let secret_path = tmp
+            .path()
+            .join("secrets")
+            .join(format!("{}.key", key.fingerprint));
+        let before = std::fs::read(&secret_path).unwrap();
+        let public_key = export_key_with_state(&state, &key.fingerprint).unwrap();
+        let imported = import_key_with_state(&state, public_key).unwrap();
+        assert_eq!(imported.fingerprint, key.fingerprint);
+        assert_eq!(imported.alias.as_deref(), Some("desk"));
+        assert_eq!(imported.trust_level, 2);
+        assert!(imported.is_own_key);
+        assert_eq!(std::fs::read(&secret_path).unwrap(), before);
     }
 
     #[test]
