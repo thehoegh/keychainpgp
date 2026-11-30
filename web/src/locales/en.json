@@ -42,6 +42,7 @@
   "verify_error_no_keys": "No keys in keyring. Import the signer's public key first.",
   "verify_valid": "Valid Signature",
   "verify_signed_by": "Signed by: {name}",
+  "verify_signed_content": "Signed content",
   "verify_failed": "Verification Failed",
   "verify_signer_not_found": "The signer's key may not be in your keyring.",
 

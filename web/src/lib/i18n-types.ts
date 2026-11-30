@@ -23,6 +23,7 @@ export type MessageKey =
   | "verify_title" | "verify_placeholder" | "verify_btn"
   | "verify_error_empty" | "verify_error_no_keys"
   | "verify_valid" | "verify_signed_by" | "verify_failed" | "verify_signer_not_found"
+  | "verify_signed_content"
   /* Key Manager */
   | "keys_title" | "keys_generate_btn" | "keys_import_btn"
   | "keys_empty" | "keys_own_label" | "keys_unnamed"

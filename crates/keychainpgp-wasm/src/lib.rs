@@ -35,6 +35,7 @@ struct KeyPairResult {
 struct VerifyResultJs {
     valid: bool,
     signer_fingerprint: Option<String>,
+    content: String,
 }
 
 /// Result of key inspection, returned as a JS object.
@@ -167,9 +168,41 @@ pub fn verify(signed_data: &str, signer_key: &str) -> Result<JsValue, JsError> {
     let js_result = VerifyResultJs {
         valid: result.valid,
         signer_fingerprint: result.signer_fingerprint,
+        content: String::from_utf8_lossy(&result.content).into_owned(),
     };
 
     serde_wasm_bindgen::to_value(&js_result).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// Split imported armor into a public certificate and an optional secret key.
+///
+/// `public_key` never contains a private key block.
+#[wasm_bindgen(js_name = splitImportedKey)]
+pub fn split_imported_key(key_data: &str) -> Result<JsValue, JsError> {
+    let engine = SequoiaEngine::new();
+    let material = engine
+        .split_imported_key(key_data.as_bytes())
+        .map_err(|e| JsError::new(&e.to_string()))?;
+    let public_key = String::from_utf8(material.pgp_data)
+        .map_err(|e| JsError::new(&format!("public key is not valid text: {e}")))?;
+    let secret_key = material
+        .secret_key
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|e| JsError::new(&format!("secret key is not valid text: {e}")))
+        })
+        .transpose()?;
+    serde_wasm_bindgen::to_value(&SplitImportJs {
+        public_key,
+        secret_key,
+    })
+    .map_err(|e| JsError::new(&e.to_string()))
+}
+
+#[derive(serde::Serialize)]
+struct SplitImportJs {
+    public_key: String,
+    secret_key: Option<String>,
 }
 
 /// Inspect a PGP key and extract metadata.
@@ -452,5 +485,22 @@ mod tests {
         // Verify with recipient's key → invalid
         let v2 = engine.verify(&signed, pub_recipient.as_bytes()).unwrap();
         assert!(!v2.valid);
+    }
+
+    #[test]
+    fn split_import_keeps_the_private_block_out_of_the_public_key() {
+        let engine = SequoiaEngine::new();
+        let key = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new("Web", "web@example.com")))
+            .unwrap();
+        let material = engine
+            .split_imported_key(key.secret_key.expose_secret())
+            .unwrap();
+        let public_key = String::from_utf8(material.pgp_data).unwrap();
+        assert!(public_key.contains("BEGIN PGP PUBLIC KEY BLOCK"));
+        assert!(!public_key.contains("PRIVATE KEY"));
+        let secret = String::from_utf8(material.secret_key.unwrap()).unwrap();
+        assert!(secret.contains("PRIVATE KEY"));
+        assert!(!secret.contains("BEGIN PGP PUBLIC KEY BLOCK"));
     }
 }

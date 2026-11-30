@@ -4,7 +4,9 @@
   import { t } from "../lib/i18n.svelte";
 
   let signedMessage = $state("");
-  let result = $state<{ valid: boolean; fingerprint: string | null } | null>(null);
+  let result = $state<{ valid: boolean; fingerprint: string | null; content: string } | null>(
+    null,
+  );
   let signerName = $state("");
   let error = $state("");
 
@@ -28,7 +30,7 @@
       try {
         const r = verify(signedMessage, key.publicKey);
         if (r.valid) {
-          result = { valid: true, fingerprint: r.signer_fingerprint };
+          result = { valid: true, fingerprint: r.signer_fingerprint, content: r.content };
           signerName = key.name ?? key.email ?? key.fingerprint.slice(-16);
           return;
         }
@@ -37,7 +39,7 @@
       }
     }
 
-    result = { valid: false, fingerprint: null };
+    result = { valid: false, fingerprint: null, content: "" };
   }
 </script>
 
@@ -71,6 +73,10 @@
             {result.fingerprint}
           </p>
         {/if}
+        <p style="font-size: 0.75rem; color: var(--color-text-secondary); margin-top: 0.75rem;">
+          {t("verify_signed_content")}
+        </p>
+        <pre style="margin-top: 0.25rem; white-space: pre-wrap; font-family: var(--color-font-mono); font-size: 0.875rem;">{result.content}</pre>
       </div>
     {:else}
       <div style="padding: 1rem; border-radius: 0.5rem; border: 1px solid var(--color-danger); background: rgba(239, 68, 68, 0.1);">
