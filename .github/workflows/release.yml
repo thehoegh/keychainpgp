@@ -178,11 +178,17 @@ jobs:
           path: artifacts
       - name: Display artifacts
         run: find artifacts -type f | sort
+      - name: Write checksums
+        working-directory: artifacts
+        run: find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          body: |
+            Desktop binaries are unsigned. SHA256SUMS is the integrity check.
           files: |
+            artifacts/SHA256SUMS
             artifacts/release-linux/**/*
             artifacts/release-linux-portable/**/*
             artifacts/release-macos/**/*
