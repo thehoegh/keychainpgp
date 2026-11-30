@@ -15,6 +15,14 @@
 
   let isCompose = $derived(appStore.inputMode === "compose");
   const desktop = isDesktop();
+  let signerFingerprint = $state("");
+
+  $effect(() => {
+    const keys = keyStore.ownKeys.filter((key) => !key.is_revoked);
+    if (!keys.some((key) => key.fingerprint === signerFingerprint)) {
+      signerFingerprint = keys[0]?.fingerprint ?? "";
+    }
+  });
 
   /**
    * Snapshot the compose field or clipboard, then freeze clipboard polling.
@@ -194,7 +202,7 @@
     appStore.setStatus(m.sign_in_progress(), 0);
 
     async function doSign(passphrase?: string) {
-      const result = await signText(message, passphrase);
+      const result = await signText(message, passphrase, signerFingerprint || undefined);
       if (!result.success) {
         appStore.openModal("error", { error: result.message });
         return;
@@ -378,4 +386,20 @@
       {#if desktop}<Kbd keys={[m.kbd_ctrl(), m.kbd_shift(), "V"]} />{/if}
     </button>
   </div>
+
+  {#if keyStore.ownKeys.filter((key) => !key.is_revoked).length > 1}
+    <label class="mt-3 flex items-center gap-2 text-sm text-[var(--color-text-secondary)]">
+      {m.sign_choose_key()}
+      <select
+        class="rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 text-[var(--color-text)]"
+        bind:value={signerFingerprint}
+      >
+        {#each keyStore.ownKeys.filter((key) => !key.is_revoked) as key (key.fingerprint)}
+          <option value={key.fingerprint}>
+            {key.name || key.email || key.fingerprint.slice(0, 16)}
+          </option>
+        {/each}
+      </select>
+    </label>
+  {/if}
 </div>

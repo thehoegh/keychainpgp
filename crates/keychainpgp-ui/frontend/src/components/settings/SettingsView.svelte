@@ -141,8 +141,8 @@
   }
 
   const PROXY_PRESETS: Record<string, string> = {
-    tor: "socks5://127.0.0.1:9050",
-    lokinet: "socks5://127.0.0.1:1080",
+    tor: "socks5h://127.0.0.1:9050",
+    lokinet: "socks5h://127.0.0.1:1080",
   };
 
   function toggleProxy() {
@@ -641,7 +641,7 @@
             type="text"
             value={settingsStore.settings.proxy_url}
             onchange={(e) =>
-              settingsStore.save({ proxy_url: e.currentTarget.value || "socks5://127.0.0.1:9050" })}
+              settingsStore.save({ proxy_url: e.currentTarget.value || "socks5h://127.0.0.1:9050" })}
             placeholder={m.settings_proxy_placeholder()}
             class="w-full rounded border border-[var(--color-border)] bg-[var(--color-bg)] px-2 py-1 font-mono
                    text-sm text-xs focus:ring-2 focus:ring-[var(--color-primary)] focus:outline-none"

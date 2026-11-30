@@ -1,4 +1,4 @@
-import { readClipboard, clearClipboard } from "$lib/tauri";
+import { readClipboard, scheduleClipboardClear } from "$lib/tauri";
 import { isPgpMessage, isPgpSignedMessage } from "$lib/utils";
 import {
   beginClipboardRead,
@@ -11,7 +11,6 @@ import { settingsStore } from "./settings.svelte";
 
 let content: string | null = $state(null);
 let pollInterval: ReturnType<typeof setInterval> | null = null;
-let autoClearTimer: ReturnType<typeof setTimeout> | null = null;
 let polling = false;
 /** See `clipboard-generation.ts` for why a stale read may still publish. */
 const reads = createClipboardReads();
@@ -81,26 +80,9 @@ export const clipboardStore = {
 
   /** Schedule clipboard auto-clear after decrypt/encrypt. OPSEC forces 10s. */
   scheduleAutoClear() {
-    if (autoClearTimer) {
-      clearTimeout(autoClearTimer);
-      autoClearTimer = null;
-    }
-
     const s = settingsStore.settings;
-    const isOpsec = s.opsec_mode;
-
-    // In OPSEC mode: always clear after 10s. Otherwise: use user setting.
-    if (!isOpsec && !s.auto_clear_enabled) return;
-
-    const delaySecs = isOpsec ? 10 : s.auto_clear_delay_secs;
-
-    autoClearTimer = setTimeout(async () => {
-      try {
-        await clearClipboard();
-      } catch {
-        // ignore
-      }
-      autoClearTimer = null;
-    }, delaySecs * 1000);
+    if (!s.opsec_mode && !s.auto_clear_enabled) return;
+    const delaySecs = s.opsec_mode ? 10 : s.auto_clear_delay_secs;
+    void scheduleClipboardClear(delaySecs).catch(() => {});
   },
 };

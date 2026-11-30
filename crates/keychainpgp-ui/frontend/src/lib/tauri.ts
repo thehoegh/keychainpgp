@@ -45,6 +45,7 @@ export interface VerifyResultInfo {
   signer_fingerprint: string | null;
   trust_level: number;
   message: string;
+  content: string;
 }
 
 export interface SubkeyInfoDto {
@@ -127,8 +128,16 @@ export async function signClipboard(passphrase?: string): Promise<SignResult> {
   return invoke("sign_clipboard", { passphrase: passphrase ?? null });
 }
 
-export async function signText(text: string, passphrase?: string): Promise<SignResult> {
-  return invoke("sign_text", { text, passphrase: passphrase ?? null });
+export async function signText(
+  text: string,
+  passphrase?: string,
+  fingerprint?: string,
+): Promise<SignResult> {
+  return invoke("sign_text", {
+    text,
+    passphrase: passphrase ?? null,
+    fingerprint: fingerprint ?? null,
+  });
 }
 
 export async function verifyClipboard(): Promise<VerifyResultInfo> {
@@ -205,12 +214,17 @@ export async function exportKeyQr(fingerprint: string): Promise<string> {
   return invoke("export_key_qr", { fingerprint });
 }
 
-export async function wkdLookup(email: string): Promise<KeyInfo | null> {
+export interface WkdLookup {
+  key: KeyInfo;
+  public_key: string;
+}
+
+export async function wkdLookup(email: string): Promise<WkdLookup> {
   return invoke("wkd_lookup", { email });
 }
 
-export async function wkdFetchAndImport(email: string): Promise<KeyInfo> {
-  return invoke("wkd_fetch_and_import", { email });
+export async function wkdFetchAndImport(email: string, publicKey: string): Promise<KeyInfo> {
+  return invoke("wkd_fetch_and_import", { email, publicKey });
 }
 
 export async function keyserverSearch(
@@ -256,6 +270,10 @@ export async function writeClipboard(text: string): Promise<void> {
 
 export async function clearClipboard(): Promise<void> {
   return invoke("clear_clipboard");
+}
+
+export async function scheduleClipboardClear(delaySecs: number): Promise<void> {
+  return invoke("schedule_clipboard_clear", { delaySecs });
 }
 
 // --- Sync ---

@@ -31,14 +31,27 @@
   onDestroy(() => onDismiss?.());
 
   // Compute initial selection from encrypt-to-self settings
+  function usable(key: KeyInfo): boolean {
+    return !key.is_revoked;
+  }
+
+  function recipientMeta(key: KeyInfo): string {
+    const base = keySecondary(key, shortFingerprint(key.fingerprint));
+    if (!key.expires_at) return base;
+    return `${base} · ${m.key_details_expires_prefix()} ${key.expires_at.slice(0, 10)}`;
+  }
+
   function getInitialSelection(): Set<string> {
     const set = new Set<string>();
+    const own = keyStore.ownKeys.filter(usable);
     if (settingsStore.settings.encrypt_to_self) {
       const selfKeys = settingsStore.settings.encrypt_to_self_keys;
       if (selfKeys.length > 0) {
-        for (const fp of selfKeys) set.add(fp);
+        for (const fp of selfKeys) {
+          if (own.some((key) => key.fingerprint === fp)) set.add(fp);
+        }
       } else {
-        for (const k of keyStore.ownKeys) set.add(k.fingerprint);
+        for (const key of own) set.add(key.fingerprint);
       }
     }
     return set;
@@ -57,8 +70,10 @@
     );
   }
 
-  let filteredOwnKeys = $derived(keyStore.ownKeys.filter(matchesSearch));
-  let filteredContactKeys = $derived(keyStore.contactKeys.filter(matchesSearch));
+  let filteredOwnKeys = $derived(keyStore.ownKeys.filter((key) => usable(key) && matchesSearch(key)));
+  let filteredContactKeys = $derived(
+    keyStore.contactKeys.filter((key) => usable(key) && matchesSearch(key)),
+  );
 
   function toggleKey(fp: string) {
     if (selected.has(fp)) {
@@ -145,7 +160,7 @@
     {:else}
       <div class="max-h-72 space-y-2 overflow-auto">
         <!-- My Keys -->
-        {#if keyStore.ownKeys.length > 0}
+        {#if keyStore.ownKeys.some((key) => !key.is_revoked)}
           <div>
             <button
               class="flex w-full items-center gap-1.5 py-1 text-xs font-semibold
@@ -187,7 +202,7 @@
                     <div class="min-w-0 flex-1">
                       <p class="truncate text-sm font-medium">{keyLabel(k)}</p>
                       <p class="truncate text-xs text-[var(--color-text-secondary)]">
-                        {keySecondary(k, shortFingerprint(k.fingerprint))}
+                        {recipientMeta(k)}
                       </p>
                     </div>
                   </button>
@@ -203,7 +218,7 @@
         {/if}
 
         <!-- Contacts -->
-        {#if keyStore.contactKeys.length > 0}
+        {#if keyStore.contactKeys.some((key) => !key.is_revoked)}
           <div>
             <button
               class="flex w-full items-center gap-1.5 py-1 text-xs font-semibold
@@ -245,7 +260,7 @@
                     <div class="min-w-0 flex-1">
                       <p class="truncate text-sm font-medium">{keyLabel(k)}</p>
                       <p class="truncate text-xs text-[var(--color-text-secondary)]">
-                        {keySecondary(k, shortFingerprint(k.fingerprint))}
+                        {recipientMeta(k)}
                       </p>
                     </div>
                   </button>

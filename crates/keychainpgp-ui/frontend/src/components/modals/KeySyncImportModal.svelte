@@ -29,7 +29,6 @@
   let scannedParts = $state<Map<number, string>>(new Map());
   let scannedFountain = $state<FountainPart[]>([]);
   let totalParts = $state(0);
-  let passphraseFromQr = $state(false);
 
   // Track which parts were scanned directly vs recovered via fountain
   let directScanned = $state<Set<number>>(new Set());
@@ -71,8 +70,7 @@
     // Auto-detect passphrase QR
     if (content.startsWith("KCPGP-PASS:")) {
       passphrase = content.slice(11);
-      passphraseFromQr = true;
-      return false; // keep scanning for data parts
+      return false;
     }
 
     // Try as fountain parity part
@@ -111,7 +109,6 @@
     directScanned = new Set();
     fountainRecovered = new Set();
     totalParts = 0;
-    passphraseFromQr = false;
     scanning = true;
   }
 
@@ -141,20 +138,6 @@
       importing = false;
     }
   }
-
-  // Auto-import when QR scan captured both data and passphrase
-  $effect(() => {
-    if (
-      passphraseFromQr &&
-      encryptedData &&
-      passphrase &&
-      !importing &&
-      importedCount === null &&
-      !scanning
-    ) {
-      handleImport();
-    }
-  });
 
   const scanProgress = $derived(
     totalParts > 0
