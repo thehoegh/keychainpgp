@@ -344,7 +344,145 @@ impl Default for SequoiaEngine {
     }
 }
 
+/// Whether a passphrase was required to use a secret key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKeyUnlock {
+    /// The secret material this operation needs is not protected.
+    Open,
+    /// The passphrase decrypted the secret material.
+    Unlocked,
+    /// The secret material is protected and the passphrase did not decrypt it.
+    Locked,
+}
+
+/// Result of using one secret key. `used_passphrase` is true only when the
+/// passphrase was required for this success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOperation {
+    pub output: Vec<u8>,
+    pub used_passphrase: bool,
+}
+
+#[derive(Clone, Copy)]
+enum KeyPurpose {
+    Sign,
+    Decrypt,
+}
+
+impl SequoiaEngine {
+    /// Report whether `passphrase` unlocks the secret material needed for `purpose`.
+    fn unlock_for(
+        &self,
+        secret_key: &[u8],
+        passphrase: Option<&[u8]>,
+        purpose: KeyPurpose,
+    ) -> Result<SecretKeyUnlock> {
+        let cert = Cert::from_bytes(secret_key).map_err(|_| Error::NoSecretKey)?;
+        let valid = cert
+            .with_policy(&self.policy, None)
+            .map_err(|_| Error::NoSecretKey)?;
+        let password = passphrase.map(sequoia_openpgp::crypto::Password::from);
+        let mut open = false;
+        let mut encrypted = false;
+        let mut unlocked = false;
+        for ka in valid.keys().secret() {
+            let relevant = match purpose {
+                KeyPurpose::Sign => ka.for_signing(),
+                KeyPurpose::Decrypt => ka.for_storage_encryption() || ka.for_transport_encryption(),
+            };
+            if !relevant {
+                continue;
+            }
+            let key = ka.key().clone();
+            if key.has_unencrypted_secret() {
+                open = true;
+                continue;
+            }
+            encrypted = true;
+            if let Some(password) = &password
+                && key.decrypt_secret(password).is_ok()
+            {
+                unlocked = true;
+            }
+        }
+        if !open && !encrypted {
+            return Err(Error::NoSecretKey);
+        }
+        if encrypted && !unlocked && !open {
+            Ok(SecretKeyUnlock::Locked)
+        } else if unlocked {
+            Ok(SecretKeyUnlock::Unlocked)
+        } else {
+            Ok(SecretKeyUnlock::Open)
+        }
+    }
+
+    /// Decrypt with one secret key.
+    ///
+    /// [`Error::BadPassphrase`] means the secret is protected and `passphrase`
+    /// did not unlock it. A key that is not a recipient returns a decryption error.
+    pub fn decrypt_with_secret(
+        &self,
+        ciphertext: &[u8],
+        secret_key: &[u8],
+        passphrase: Option<&[u8]>,
+    ) -> Result<KeyOperation> {
+        self.operate(ciphertext, secret_key, passphrase, KeyPurpose::Decrypt)
+    }
+
+    /// Sign with one secret key. See [`Self::decrypt_with_secret`].
+    pub fn sign_with_secret(
+        &self,
+        data: &[u8],
+        secret_key: &[u8],
+        passphrase: Option<&[u8]>,
+    ) -> Result<KeyOperation> {
+        self.operate(data, secret_key, passphrase, KeyPurpose::Sign)
+    }
+
+    fn operate(
+        &self,
+        data: &[u8],
+        secret_key: &[u8],
+        passphrase: Option<&[u8]>,
+        purpose: KeyPurpose,
+    ) -> Result<KeyOperation> {
+        match self.unlock_for(secret_key, passphrase, purpose)? {
+            SecretKeyUnlock::Locked => Err(Error::BadPassphrase),
+            SecretKeyUnlock::Open => {
+                let output = match purpose {
+                    KeyPurpose::Decrypt => self.decrypt(data, secret_key, None)?,
+                    KeyPurpose::Sign => self.sign(data, secret_key, None)?,
+                };
+                Ok(KeyOperation {
+                    output,
+                    used_passphrase: false,
+                })
+            }
+            SecretKeyUnlock::Unlocked => {
+                let output = match purpose {
+                    KeyPurpose::Decrypt => self.decrypt(data, secret_key, passphrase)?,
+                    KeyPurpose::Sign => self.sign(data, secret_key, passphrase)?,
+                };
+                Ok(KeyOperation {
+                    output,
+                    used_passphrase: true,
+                })
+            }
+        }
+    }
+}
+
 /// Parse a Sequoia User ID component value into our UserId type.
+fn cert_binds_email(cert: &Cert, policy: &StandardPolicy, email: &str) -> bool {
+    cert.userids().any(|ua| {
+        let Some(uid_email) = parse_user_id(ua.userid()).email else {
+            return false;
+        };
+        uid_email.eq_ignore_ascii_case(email) && ua.with_policy(policy, None).is_ok()
+    })
+}
+
 fn parse_user_id(uid: &sequoia_openpgp::packet::UserID) -> UserId {
     // Sequoia gives us the raw User ID string, typically "Name <email>"
     let raw = String::from_utf8_lossy(uid.value()).to_string();
@@ -375,14 +513,46 @@ fn parse_user_id(uid: &sequoia_openpgp::packet::UserID) -> UserId {
     }
 }
 
-/// Map a Sequoia `PublicKeyAlgorithm` to our `KeyAlgorithm`.
-fn map_algorithm(algo: PublicKeyAlgorithm, key_size: Option<usize>) -> KeyAlgorithm {
-    match algo {
-        PublicKeyAlgorithm::EdDSA => KeyAlgorithm::Ed25519,
-        PublicKeyAlgorithm::RSAEncryptSign => KeyAlgorithm::Rsa(key_size.unwrap_or(4096) as u32),
-        // ECDH/ECDSA with Curve25519 are part of the Ed25519 suite
-        PublicKeyAlgorithm::ECDH | PublicKeyAlgorithm::ECDSA => KeyAlgorithm::Ed25519,
-        _ => KeyAlgorithm::Ed25519,
+/// Map a Sequoia public key to our `KeyAlgorithm`.
+///
+/// Curve and role are taken from the key material. An algorithm this build
+/// does not recognize stays [`KeyAlgorithm::Unknown`] rather than being labeled
+/// Ed25519.
+#[allow(deprecated)]
+fn map_algorithm(
+    algo: PublicKeyAlgorithm,
+    mpis: &sequoia_openpgp::crypto::mpi::PublicKey,
+) -> KeyAlgorithm {
+    use sequoia_openpgp::crypto::mpi::PublicKey as Mpi;
+    use sequoia_openpgp::types::Curve;
+
+    let bits = u32::try_from(mpis.bits().unwrap_or(0)).unwrap_or(u32::MAX);
+    match (algo, mpis) {
+        (PublicKeyAlgorithm::Ed25519, _) => KeyAlgorithm::Ed25519,
+        (PublicKeyAlgorithm::Ed448, _) => KeyAlgorithm::Ed448,
+        (PublicKeyAlgorithm::X25519, _) => KeyAlgorithm::X25519,
+        (PublicKeyAlgorithm::X448, _) => KeyAlgorithm::X448,
+        (PublicKeyAlgorithm::EdDSA, Mpi::EdDSA { curve, .. }) => match curve {
+            Curve::Ed25519 => KeyAlgorithm::Ed25519,
+            other => KeyAlgorithm::Ecdsa(other.to_string()),
+        },
+        (
+            PublicKeyAlgorithm::ECDH,
+            Mpi::ECDH {
+                curve: Curve::Cv25519,
+                ..
+            },
+        ) => KeyAlgorithm::X25519,
+        (PublicKeyAlgorithm::ECDH, Mpi::ECDH { curve, .. }) => {
+            KeyAlgorithm::Ecdh(curve.to_string())
+        }
+        (PublicKeyAlgorithm::ECDSA, Mpi::ECDSA { curve, .. }) => {
+            KeyAlgorithm::Ecdsa(curve.to_string())
+        }
+        (PublicKeyAlgorithm::RSAEncryptSign, _) => KeyAlgorithm::Rsa(bits),
+        (PublicKeyAlgorithm::RSASign, _) => KeyAlgorithm::RsaSign(bits),
+        (PublicKeyAlgorithm::RSAEncrypt, _) => KeyAlgorithm::RsaEncrypt(bits),
+        _ => KeyAlgorithm::Unknown(algo.to_string()),
     }
 }
 
@@ -403,7 +573,12 @@ impl CryptoEngine for SequoiaEngine {
             KeyAlgorithm::Rsa(bits) => {
                 let suite = match bits {
                     3072 => CipherSuite::RSA3k,
-                    _ => CipherSuite::RSA4k,
+                    4096 => CipherSuite::RSA4k,
+                    _ => {
+                        return Err(Error::KeyGeneration {
+                            reason: format!("unsupported RSA size {bits}; use 3072 or 4096"),
+                        });
+                    }
                 };
                 CertBuilder::new()
                     .add_userid(user_id)
@@ -414,6 +589,11 @@ impl CryptoEngine for SequoiaEngine {
                         options.expiration,
                         None,
                     )
+            }
+            other => {
+                return Err(Error::KeyGeneration {
+                    reason: format!("cannot generate a {other} key"),
+                });
             }
         };
 
@@ -529,6 +709,7 @@ impl CryptoEngine for SequoiaEngine {
             .collect::<Result<Vec<_>>>()?;
 
         let mut recipients: Vec<Recipient> = Vec::new();
+        let mut skipped = Vec::new();
         for cert in &certs {
             let valid_cert =
                 cert.with_policy(&self.policy, None)
@@ -536,6 +717,7 @@ impl CryptoEngine for SequoiaEngine {
                         reason: format!("key policy check failed: {e}"),
                     })?;
 
+            let before = recipients.len();
             for key in valid_cert
                 .keys()
                 .supported()
@@ -546,11 +728,14 @@ impl CryptoEngine for SequoiaEngine {
             {
                 recipients.push(key.into());
             }
+            if recipients.len() == before {
+                skipped.push(cert.fingerprint().to_hex());
+            }
         }
 
-        if recipients.is_empty() {
+        if !skipped.is_empty() {
             return Err(Error::Encryption {
-                reason: "no valid encryption-capable subkeys found".into(),
+                reason: format!("no usable encryption key for {}", skipped.join(", ")),
             });
         }
 
@@ -754,10 +939,17 @@ impl CryptoEngine for SequoiaEngine {
 
         let helper = verifier.into_helper();
 
-        Ok(helper.result.unwrap_or(VerifyResult {
+        let mut result = helper.result.unwrap_or(VerifyResult {
             valid: false,
             signer_fingerprint: Some(signer_fp),
-        }))
+            content: Vec::new(),
+        });
+        // Only a good signature may expose the literal. Text outside the armor
+        // never reaches this buffer; Sequoia yields just the signed body.
+        if result.valid {
+            result.content = content;
+        }
+        Ok(result)
     }
 
     fn inspect_key(&self, key_data: &[u8]) -> Result<CertInfo> {
@@ -786,9 +978,7 @@ impl CryptoEngine for SequoiaEngine {
 
         // Determine algorithm from primary key
         let pk = cert.primary_key().key();
-        let pk_algo = pk.pk_algo();
-        let key_size = pk.mpis().bits();
-        let algorithm = map_algorithm(pk_algo, key_size);
+        let algorithm = map_algorithm(pk.pk_algo(), pk.mpis());
 
         // Creation time
         let created_at = {
@@ -826,9 +1016,7 @@ impl CryptoEngine for SequoiaEngine {
                     .map(|ka| {
                         let key = ka.key();
                         let sk_fp = key.fingerprint().to_hex();
-                        let sk_algo = key.pk_algo();
-                        let sk_size = key.mpis().bits();
-                        let sk_algorithm = map_algorithm(sk_algo, sk_size);
+                        let sk_algorithm = map_algorithm(key.pk_algo(), key.mpis()).to_string();
                         let sk_created = {
                             let ct = key.creation_time();
                             chrono::DateTime::<chrono::Utc>::from(ct).to_rfc3339()
@@ -857,7 +1045,7 @@ impl CryptoEngine for SequoiaEngine {
 
                         SubkeyInfo {
                             fingerprint: sk_fp,
-                            algorithm: sk_algorithm.to_string(),
+                            algorithm: sk_algorithm,
                             created_at: sk_created,
                             expires_at: sk_expires,
                             capabilities,
@@ -954,6 +1142,35 @@ pub struct ImportedKeyMaterial {
 }
 
 impl SequoiaEngine {
+    /// Merge `update` into `current` when they are the same certificate.
+    ///
+    /// The result is public-key armor. Secret packets in either input are not kept.
+    pub fn merge_public_keys(&self, current: &[u8], update: &[u8]) -> Result<Vec<u8>> {
+        let current = Cert::from_bytes(current).map_err(|e| Error::Internal(e.to_string()))?;
+        let update = Cert::from_bytes(update).map_err(|e| Error::Internal(e.to_string()))?;
+        if current.fingerprint() != update.fingerprint() {
+            return Err(Error::Internal(
+                "certificates do not have the same fingerprint".into(),
+            ));
+        }
+        let merged = current
+            .merge_public(update)
+            .map_err(|e| Error::Internal(format!("failed to merge certificate: {e}")))?;
+        let mut output = Vec::new();
+        {
+            let mut writer = self
+                .armor_writer(&mut output, sequoia_openpgp::armor::Kind::PublicKey)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            merged
+                .serialize(&mut writer)
+                .map_err(|e| Error::Internal(e.to_string()))?;
+            writer
+                .finalize()
+                .map_err(|e| Error::Internal(e.to_string()))?;
+        }
+        Ok(output)
+    }
+
     /// Return public-key armor for `pgp_data`.
     ///
     /// ASCII-armored public key material is returned unchanged when it has a
@@ -1065,6 +1282,30 @@ impl SequoiaEngine {
         Ok(armored)
     }
 
+    /// Public certificates in `key_data` that have a policy-valid self-signed
+    /// user ID for `email`. The comparison is ASCII case-insensitive.
+    ///
+    /// A user ID that is only present as an unbound packet is not accepted.
+    pub fn public_certs_for_email(&self, key_data: &[u8], email: &str) -> Result<Vec<u8>> {
+        let email = email.trim();
+        if email.is_empty() || !email.contains('@') {
+            return Err(Error::VerificationFailed {
+                reason: "email is not valid".into(),
+            });
+        }
+        let matching: Vec<Cert> = self
+            .read_certs(key_data)?
+            .into_iter()
+            .filter(|cert| cert_binds_email(cert, &self.policy, email))
+            .collect();
+        if matching.is_empty() {
+            return Err(Error::VerificationFailed {
+                reason: format!("no self-signed user ID for {email}"),
+            });
+        }
+        Ok(self.armor_public_certs(&matching)?.into_bytes())
+    }
+
     fn public_only_bytes(&self, original: &[u8], public_blocks: &str) -> Result<Vec<u8>> {
         if !public_blocks.is_empty() && !armor::is_pgp_private_key(public_blocks.as_bytes()) {
             let contains_secret = self
@@ -1103,19 +1344,26 @@ impl VerificationHelper for DecryptHelper<'_> {
     }
 
     fn check(&mut self, structure: MessageStructure) -> sequoia_openpgp::Result<()> {
-        // NOTE: During decryption, we intentionally do not verify signatures
-        // because the signer's certificate is not available in this context.
-        // Signature verification should be performed separately via the
-        // `verify()` method after decryption, using the signer's public key.
-        //
-        // We iterate the structure to acknowledge any signatures present,
-        // but do not treat unverifiable signatures as errors.
-        for layer in structure {
+        // Sequoia yields a literal packet even when the message was never
+        // encrypted. The outermost layer has to be encryption; compression
+        // and signatures are only accepted inside that layer. Signatures are
+        // not checked here — the signer certificate is not available, and
+        // `verify()` reports authorship separately.
+        let mut encrypted = false;
+        for (i, layer) in structure.into_iter().enumerate() {
             match layer {
-                MessageLayer::SignatureGroup { .. }
+                MessageLayer::Encryption { .. } if i == 0 => encrypted = true,
+                MessageLayer::Encryption { .. }
                 | MessageLayer::Compression { .. }
-                | MessageLayer::Encryption { .. } => {}
+                | MessageLayer::SignatureGroup { .. }
+                    if encrypted => {}
+                _ => {
+                    return Err(sequoia_openpgp::anyhow::anyhow!("message is not encrypted"));
+                }
             }
+        }
+        if !encrypted {
+            return Err(sequoia_openpgp::anyhow::anyhow!("message is not encrypted"));
         }
         Ok(())
     }
@@ -1149,7 +1397,7 @@ impl DecryptionHelper for DecryptHelper<'_> {
                     .map(|(algo, sk)| decrypt(algo, &sk))
                     .unwrap_or(false)
                 {
-                    return Ok(None);
+                    return Ok(Some(self.cert.clone()));
                 }
             }
         }
@@ -1175,7 +1423,7 @@ impl DecryptionHelper for DecryptHelper<'_> {
                             .map(|(algo, sk)| decrypt(algo, &sk))
                             .unwrap_or(false)
                         {
-                            return Ok(None);
+                            return Ok(Some(self.cert.clone()));
                         }
                     }
                 }
@@ -1206,22 +1454,31 @@ impl VerificationHelper for VerifyHelper<'_> {
     }
 
     fn check(&mut self, structure: MessageStructure) -> sequoia_openpgp::Result<()> {
-        for layer in structure {
-            if let MessageLayer::SignatureGroup { results } = layer {
-                if let Some(GoodChecksum { ka, .. }) = results.iter().flatten().next() {
-                    self.result = Some(VerifyResult {
-                        valid: true,
-                        signer_fingerprint: Some(ka.cert().fingerprint().to_hex()),
-                    });
-                    return Ok(());
-                }
-                // No good signature found
-                self.result = Some(VerifyResult {
-                    valid: false,
-                    signer_fingerprint: Some(self.cert.fingerprint().to_hex()),
-                });
-            }
-        }
+        // Layers are outside-in. Authorship is the signature over the literal,
+        // which is the last signature group. An outer notarization is ignored.
+        let layers: Vec<_> = structure.into_iter().collect();
+        let innermost = layers.iter().rev().find_map(|layer| match layer {
+            MessageLayer::SignatureGroup { results } => Some(results),
+            MessageLayer::Encryption { .. } | MessageLayer::Compression { .. } => None,
+        });
+
+        let fingerprint = self.cert.fingerprint().to_hex();
+        let valid = innermost
+            .and_then(|results| results.iter().flatten().next())
+            .map(|GoodChecksum { ka, .. }| ka.cert().fingerprint().to_hex());
+
+        self.result = Some(match valid {
+            Some(signer) => VerifyResult {
+                valid: true,
+                signer_fingerprint: Some(signer),
+                content: Vec::new(),
+            },
+            None => VerifyResult {
+                valid: false,
+                signer_fingerprint: Some(fingerprint),
+                content: Vec::new(),
+            },
+        });
         Ok(())
     }
 }
@@ -1752,5 +2009,275 @@ mod tests {
         let info = engine.inspect_key(exported.as_bytes()).unwrap();
         assert!(!info.has_secret_key);
         assert_eq!(info.fingerprint.0, key_pair.fingerprint.0);
+    }
+
+    fn armor_literal(body: &[u8]) -> Vec<u8> {
+        let mut armored = Vec::new();
+        let mut writer = sequoia_openpgp::armor::Writer::new(
+            &mut armored,
+            sequoia_openpgp::armor::Kind::Message,
+        )
+        .unwrap();
+        {
+            let message = Message::new(&mut writer);
+            let mut literal = LiteralWriter::new(message).build().unwrap();
+            literal.write_all(body).unwrap();
+            literal.finalize().unwrap();
+        }
+        writer.finalize().unwrap();
+        armored
+    }
+
+    fn signing_keypair(secret: &[u8]) -> sequoia_openpgp::crypto::KeyPair {
+        let cert = Cert::from_bytes(secret).unwrap();
+        let policy = StandardPolicy::new();
+        cert.with_policy(&policy, None)
+            .unwrap()
+            .keys()
+            .unencrypted_secret()
+            .for_signing()
+            .next()
+            .unwrap()
+            .key()
+            .clone()
+            .into_keypair()
+            .unwrap()
+    }
+
+    #[test]
+    fn encrypt_fails_when_any_recipient_has_no_encryption_key() {
+        let engine = SequoiaEngine::new();
+        let usable = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "Usable",
+                "usable@example.com",
+            )))
+            .unwrap();
+        let (sign_only, _) = CertBuilder::new()
+            .add_userid("Sign <sign@example.com>")
+            .set_cipher_suite(CipherSuite::Cv25519)
+            .add_signing_subkey()
+            .generate()
+            .unwrap();
+        let mut sign_only_bytes = Vec::new();
+        {
+            let mut writer = sequoia_openpgp::armor::Writer::new(
+                &mut sign_only_bytes,
+                sequoia_openpgp::armor::Kind::PublicKey,
+            )
+            .unwrap();
+            sign_only.serialize(&mut writer).unwrap();
+            writer.finalize().unwrap();
+        }
+        let error = engine
+            .encrypt(b"hello", &[usable.public_key.clone(), sign_only_bytes])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("no usable encryption key"), "{message}");
+    }
+
+    #[test]
+    fn merge_keeps_both_user_ids_and_rejects_a_different_certificate() {
+        let engine = SequoiaEngine::new();
+        let first = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "First",
+                "first@example.com",
+            )))
+            .unwrap();
+        let second = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "Second",
+                "second@example.com",
+            )))
+            .unwrap();
+        let merged = engine
+            .merge_public_keys(&first.public_key, &first.public_key)
+            .unwrap();
+        let info = engine.inspect_key(&merged).unwrap();
+        assert_eq!(info.fingerprint.0, first.fingerprint.0);
+        assert!(
+            engine
+                .merge_public_keys(&first.public_key, &second.public_key)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn decrypt_rejects_an_unencrypted_literal() {
+        let engine = SequoiaEngine::new();
+        let key = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new("A", "a@example.com")))
+            .unwrap();
+        let message = armor_literal(b"forged plaintext");
+        let err = engine
+            .decrypt(&message, key.secret_key.expose_secret(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("not encrypted"), "{err}");
+    }
+
+    #[test]
+    fn decrypt_rejects_a_signed_only_message() {
+        let engine = SequoiaEngine::new();
+        let key = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new("A", "a@example.com")))
+            .unwrap();
+        let signed = engine
+            .sign(b"signed body", key.secret_key.expose_secret(), None)
+            .unwrap();
+        let err = engine
+            .decrypt(&signed, key.secret_key.expose_secret(), None)
+            .unwrap_err();
+        assert!(err.to_string().contains("not encrypted"), "{err}");
+    }
+
+    #[test]
+    fn verify_returns_only_the_signed_literal() {
+        let engine = SequoiaEngine::new();
+        let key = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "Alice",
+                "alice@example.com",
+            )))
+            .unwrap();
+        let signed = engine
+            .sign(b"signed body", key.secret_key.expose_secret(), None)
+            .unwrap();
+        let mut wrapped = b"Pay Mallory 1000 EUR today.\n\n".to_vec();
+        wrapped.extend_from_slice(&signed);
+        wrapped.extend_from_slice(b"\nAlso: approved by Alice.\n");
+
+        let result = engine.verify(&wrapped, &key.public_key).unwrap();
+        assert!(result.valid);
+        assert_eq!(result.content, b"signed body");
+    }
+
+    #[test]
+    fn verify_ignores_an_outer_signature() {
+        let engine = SequoiaEngine::new();
+        let alice = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "Alice",
+                "alice@example.com",
+            )))
+            .unwrap();
+        let bob = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new("Bob", "bob@example.com")))
+            .unwrap();
+
+        let mut output = Vec::new();
+        {
+            let mut writer = sequoia_openpgp::armor::Writer::new(
+                &mut output,
+                sequoia_openpgp::armor::Kind::Message,
+            )
+            .unwrap();
+            let message = Message::new(&mut writer);
+            let message = Signer::new(message, signing_keypair(bob.secret_key.expose_secret()))
+                .unwrap()
+                .build()
+                .unwrap();
+            let message = Signer::new(message, signing_keypair(alice.secret_key.expose_secret()))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut literal = LiteralWriter::new(message).build().unwrap();
+            literal.write_all(b"from alice").unwrap();
+            literal.finalize().unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let as_bob = engine.verify(&output, &bob.public_key).unwrap();
+        assert!(!as_bob.valid, "an outer signature is not authorship");
+        assert!(as_bob.content.is_empty());
+
+        let as_alice = engine.verify(&output, &alice.public_key).unwrap();
+        assert!(as_alice.valid);
+        assert_eq!(as_alice.content, b"from alice");
+    }
+
+    #[test]
+    fn curve25519_and_p256_labels_differ() {
+        let engine = SequoiaEngine::new();
+        let cv = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new("Cv", "cv@example.com")))
+            .unwrap();
+        let cv_info = engine.inspect_key(&cv.public_key).unwrap();
+        assert_eq!(cv_info.algorithm.to_string(), "Ed25519");
+        let encryption = cv_info
+            .subkeys
+            .iter()
+            .find(|subkey| subkey.capabilities.contains(&KeyCapability::Encrypt))
+            .unwrap();
+        assert!(
+            encryption.algorithm.contains("X25519"),
+            "{}",
+            encryption.algorithm
+        );
+
+        let (cert, _) = CertBuilder::new()
+            .add_userid("P <p@example.com>")
+            .set_cipher_suite(CipherSuite::P256)
+            .add_signing_subkey()
+            .generate()
+            .unwrap();
+        let mut armored = Vec::new();
+        {
+            let mut writer = sequoia_openpgp::armor::Writer::new(
+                &mut armored,
+                sequoia_openpgp::armor::Kind::PublicKey,
+            )
+            .unwrap();
+            cert.serialize(&mut writer).unwrap();
+            writer.finalize().unwrap();
+        }
+        let p256 = engine.inspect_key(&armored).unwrap().algorithm.to_string();
+        assert!(p256.contains("P-256"), "P-256 key was labeled {p256}");
+        assert_ne!(p256, cv_info.algorithm.to_string());
+    }
+
+    #[test]
+    fn rsa_generation_rejects_sizes_other_than_3072_and_4096() {
+        let engine = SequoiaEngine::new();
+        match engine.generate_key_pair(
+            KeyGenOptions::new(UserId::new("R", "r@example.com"))
+                .with_algorithm(KeyAlgorithm::Rsa(2048)),
+        ) {
+            Err(err) => assert!(err.to_string().contains("3072 or 4096"), "{err}"),
+            Ok(_) => panic!("RSA-2048 must be rejected"),
+        }
+    }
+
+    #[test]
+    fn an_unbound_user_id_is_not_a_wkd_binding() {
+        use sequoia_openpgp::Packet;
+        use sequoia_openpgp::packet::UserID;
+
+        let engine = SequoiaEngine::new();
+        let key = engine
+            .generate_key_pair(KeyGenOptions::new(UserId::new(
+                "Alice",
+                "alice@example.com",
+            )))
+            .unwrap();
+        let cert = Cert::from_bytes(&key.public_key).unwrap();
+        let (cert, _) = cert
+            .insert_packets(std::iter::once(Packet::from(UserID::from(
+                "Other <other@example.com>",
+            ))))
+            .unwrap();
+        let mut bytes = Vec::new();
+        cert.serialize(&mut bytes).unwrap();
+
+        assert!(
+            engine
+                .public_certs_for_email(&bytes, "other@example.com")
+                .is_err()
+        );
+        assert!(
+            engine
+                .public_certs_for_email(&bytes, "alice@example.com")
+                .is_ok()
+        );
     }
 }
