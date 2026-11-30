@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result};
-use keychainpgp_core::{CryptoEngine, SequoiaEngine};
+use keychainpgp_core::SequoiaEngine;
 use keychainpgp_keys::Keyring;
 use secrecy::ExposeSecret;
 
@@ -35,26 +35,43 @@ pub fn run(passphrase: Option<&str>) -> Result<()> {
     }
 
     let passphrase_bytes = passphrase.map(|p| p.as_bytes());
+    let mut saw_locked = false;
+    let mut last_error = None;
 
     for key_record in &own_keys {
         let secret_key = match keyring.get_secret_key(&key_record.fingerprint) {
             Ok(sk) => sk,
-            Err(_) => continue,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
         };
 
-        match engine.decrypt(&ciphertext, secret_key.expose_secret(), passphrase_bytes) {
-            Ok(plaintext) => {
+        match engine.decrypt_with_secret(&ciphertext, secret_key.expose_secret(), passphrase_bytes)
+        {
+            Ok(operation) => {
                 io::stdout()
-                    .write_all(&plaintext)
+                    .write_all(&operation.output)
                     .context("failed to write to stdout")?;
                 return Ok(());
             }
-            Err(_) => continue,
+            Err(keychainpgp_core::Error::BadPassphrase) => saw_locked = true,
+            Err(error) => last_error = Some(error.to_string()),
         }
     }
 
+    if saw_locked && last_error.is_none() {
+        anyhow::bail!(if passphrase.is_some() {
+            "incorrect passphrase"
+        } else {
+            "this private key requires a passphrase"
+        });
+    }
     anyhow::bail!(
-        "decryption failed: none of the {} private key(s) in the keyring could decrypt this message",
-        own_keys.len()
+        "{}",
+        last_error.unwrap_or_else(|| format!(
+            "decryption failed: none of the {} private key(s) in the keyring could decrypt this message",
+            own_keys.len()
+        ))
     )
 }
