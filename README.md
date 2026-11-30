@@ -72,6 +72,8 @@ KeychainPGP brings the simplicity of [OpenKeychain](https://www.openkeychain.org
 | **Linux** | `.AppImage` &middot; `.deb` | `.tar.gz` | glibc 2.35+, WebKit2GTK 4.1 |
 | **Android** | `.apk` (arm64, arm, x86_64) | &mdash; | Android 7.0+ |
 
+Desktop release binaries are unsigned. Each GitHub release includes `SHA256SUMS`; that file is the integrity check.
+
 > [!NOTE]
 > **Linux users:** Pre-built binaries require **glibc 2.35** or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+, RHEL 9+). On older distributions, [build from source](#-building-from-source).
 
@@ -84,9 +86,9 @@ KeychainPGP brings the simplicity of [OpenKeychain](https://www.openkeychain.org
 - **Global hotkeys** &mdash; <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> to encrypt, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> to decrypt
 - **Modern cryptography** &mdash; Ed25519 + X25519, powered by [Sequoia-PGP](https://sequoia-pgp.org/)
 - **System tray** &mdash; runs quietly in the background
-- **Auto-clear clipboard** &mdash; decrypted text is wiped after 30 seconds
+- **Auto-clear clipboard** &mdash; copied decrypted text is wiped after 30 seconds by default, or 10 seconds in OPSEC. The clipboard is polled only while clipboard monitoring is on
 - **Compose mode** &mdash; draft, encrypt, and sign messages in one window
-- **OPSEC mode** &mdash; RAM-only keys, no disk traces, Tor proxy support
+- **OPSEC mode** &mdash; keys created or imported in the session stay in memory and are wiped on exit. Keys already on the device stay on disk and are not used until OPSEC is turned off. A network proxy is a separate setting
 - **20 languages** &mdash; full i18n via [Paraglide](https://inlang.com/m/gerre34r/library-inlang-paraglideJs)
 - **Mobile companion** &mdash; Android app with key sync via QR codes
 - **Portable mode** &mdash; drop a `.portable` marker and run from a USB stick
@@ -119,7 +121,7 @@ keychainpgp/
 | Crate | Purpose |
 |-------|---------|
 | `keychainpgp-core` | Pure-Rust OpenPGP operations &mdash; encrypt, decrypt, sign, verify. No I/O. |
-| `keychainpgp-keys` | Key storage with SQLite and OS credential store (Keychain/DPAPI/Secret Service) |
+| `keychainpgp-keys` | Public keys in SQLite. Private keys in the OS credential store, or a mode 0600 base64 file when that store is unavailable. Android is file-only |
 | `keychainpgp-clipboard` | Clipboard watching, PGP message detection, timed auto-clear |
 | `keychainpgp-ui` | Tauri v2 desktop & mobile app with Svelte 5 frontend |
 | `keychainpgp-cli` | Command-line interface for scripting and headless use |
