@@ -394,16 +394,24 @@ fn export_key_with_state(state: &AppState, fingerprint: &str) -> Result<String, 
     public_key_armored(state, &pgp_data)
 }
 
-/// Delete a key from the keyring.
+/// Delete a key from the keyring and from the OPSEC session.
 #[tauri::command]
 pub fn delete_key(state: State<'_, AppState>, fingerprint: String) -> Result<bool, String> {
-    let keyring = state
-        .keyring
-        .lock()
-        .map_err(|e| format!("Internal error: {e}"))?;
-    keyring
-        .delete_key(&fingerprint)
-        .map_err(|e| format!("Failed to delete key: {e}"))
+    delete_key_with_state(&state, &fingerprint)
+}
+
+fn delete_key_with_state(state: &AppState, fingerprint: &str) -> Result<bool, String> {
+    let deleted = {
+        let keyring = state
+            .keyring
+            .lock()
+            .map_err(|e| format!("Internal error: {e}"))?;
+        keyring
+            .delete_key(fingerprint)
+            .map_err(|e| format!("Failed to delete key: {e}"))?
+    };
+    state.forget_session_key(fingerprint);
+    Ok(deleted)
 }
 
 /// Search keys by name, email, or fingerprint.
@@ -1184,6 +1192,63 @@ mod tests {
         assert!(!secrets.join(format!("{fingerprint}.key")).exists());
         assert!(!secrets.join(format!("{fingerprint}.rev")).exists());
         assert!(state.secret_for(fingerprint).is_ok());
+    }
+
+    #[test]
+    fn delete_key_forgets_opsec_secret_and_revocation() {
+        let (state, tmp) = setup();
+        state.opsec_mode.store(true, Ordering::SeqCst);
+        let deleted = generate_key_pair_with_state(
+            &state,
+            "Deleted".into(),
+            "deleted@example.com".into(),
+            None,
+        )
+        .unwrap();
+        let kept =
+            generate_key_pair_with_state(&state, "Kept".into(), "kept@example.com".into(), None)
+                .unwrap();
+        assert!(state.secret_for(&deleted.fingerprint).is_ok());
+        assert!(
+            state
+                .revocation_cert(&deleted.fingerprint)
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(delete_key_with_state(&state, &deleted.fingerprint).unwrap());
+
+        assert!(state.opsec_mode.load(Ordering::SeqCst));
+        assert!(state.secret_for(&deleted.fingerprint).is_err());
+        assert!(
+            state
+                .revocation_cert(&deleted.fingerprint)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .keyring
+                .lock()
+                .unwrap()
+                .get_key(&deleted.fingerprint)
+                .unwrap()
+                .is_none()
+        );
+        let secrets = tmp.path().join("secrets");
+        assert!(
+            !secrets
+                .join(format!("{}.key", deleted.fingerprint))
+                .exists()
+        );
+        assert!(
+            !secrets
+                .join(format!("{}.rev", deleted.fingerprint))
+                .exists()
+        );
+
+        assert!(state.secret_for(&kept.fingerprint).is_ok());
+        assert!(state.revocation_cert(&kept.fingerprint).unwrap().is_some());
     }
 
     #[test]

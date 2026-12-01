@@ -183,6 +183,21 @@ impl AppState {
             .clear();
     }
 
+    /// Drop one key's OPSEC secret and revocation certificate.
+    ///
+    /// In OPSEC these maps are the only copy. Removing the keyring row without
+    /// this leaves the secret in process memory.
+    pub fn forget_session_key(&self, fingerprint: &str) {
+        self.opsec_secret_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(fingerprint);
+        self.opsec_revocation_certs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(fingerprint);
+    }
+
     /// Replace any pending clipboard clear. The exit path runs it immediately.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn arm_clipboard_clear(&self, delay: Duration) {
