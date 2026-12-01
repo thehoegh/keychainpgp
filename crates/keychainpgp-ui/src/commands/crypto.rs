@@ -406,12 +406,18 @@ fn verify_impl(state: &AppState, signed_text: &str) -> Result<VerifyResultInfo, 
 pub fn sign_clipboard(
     state: State<'_, AppState>,
     passphrase: Option<String>,
+    fingerprint: Option<String>,
 ) -> Result<SignResult, String> {
     let clipboard_text = keychainpgp_clipboard::monitor::read_clipboard_text()
         .map_err(|e| format!("Could not read clipboard: {e}"))?
         .ok_or_else(|| "Your clipboard is empty. Copy some text first.".to_string())?;
 
-    let signed_text = sign_impl(&state, &clipboard_text, passphrase.as_deref(), None)?;
+    let signed_text = sign_impl(
+        &state,
+        &clipboard_text,
+        passphrase.as_deref(),
+        fingerprint.as_deref(),
+    )?;
 
     keychainpgp_clipboard::monitor::write_clipboard_text(&signed_text)
         .map_err(|e| format!("Failed to write to clipboard: {e}"))?;

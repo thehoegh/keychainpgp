@@ -124,8 +124,14 @@ export async function decryptText(text: string, passphrase?: string): Promise<De
   return invoke("decrypt_text", { text, passphrase: passphrase ?? null });
 }
 
-export async function signClipboard(passphrase?: string): Promise<SignResult> {
-  return invoke("sign_clipboard", { passphrase: passphrase ?? null });
+export async function signClipboard(
+  passphrase?: string,
+  fingerprint?: string,
+): Promise<SignResult> {
+  return invoke("sign_clipboard", {
+    passphrase: passphrase ?? null,
+    fingerprint: fingerprint ?? null,
+  });
 }
 
 export async function signText(
