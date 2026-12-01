@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- `sequoia-openpgp` is 2.5.1 and `curve25519-dalek` is 5.1.0. Symmetric backup decryption applies the standard policy to Argon2 parameters
 - Decrypt accepts only a message whose outer layer is encryption. Verify returns the signed literal, and an outer notarization is not treated as authorship
 - A configured proxy is used for keyserver and WKD requests. Tor and Lokinet presets use `socks5h://`. WKD imports a certificate only when it binds the looked-up address
 - Private keys use the OS credential store on macOS, Windows, and Linux. The base64 file fallback is mode 0600 and is written when that store is unavailable. Android remains file-only

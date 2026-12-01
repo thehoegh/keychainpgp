@@ -210,7 +210,7 @@ impl SequoiaEngine {
         // SKESK with esk=None always derives a key (can't fail at SKESK level),
         // so the real check is whether the derived key decrypts the SEIP correctly.
         for pw in &passwords {
-            match Self::try_decrypt_skesk_with_password(ciphertext, pw) {
+            match Self::try_decrypt_skesk_with_password(ciphertext, pw, &self.policy) {
                 Ok(data) if !data.is_empty() => return Ok(data),
                 _ => continue,
             }
@@ -229,6 +229,7 @@ impl SequoiaEngine {
     fn try_decrypt_skesk_with_password(
         ciphertext: &[u8],
         password: &sequoia_openpgp::crypto::Password,
+        policy: &StandardPolicy,
     ) -> Result<Vec<u8>> {
         use sequoia_openpgp::Packet;
         use sequoia_openpgp::parse::{PacketParser, PacketParserResult};
@@ -243,7 +244,7 @@ impl SequoiaEngine {
         while let PacketParserResult::Some(mut pp) = ppr {
             match &pp.packet {
                 Packet::SKESK(skesk) => {
-                    if let Ok((algo, sk)) = skesk.decrypt(password) {
+                    if let Ok((algo, sk)) = skesk.decrypt_with_policy(password, policy) {
                         session_key = Some((algo, sk));
                     }
                     ppr = pp
