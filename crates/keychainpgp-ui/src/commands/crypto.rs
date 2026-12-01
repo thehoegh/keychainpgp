@@ -139,6 +139,32 @@ fn passphrase_for<'a>(
     cached.as_deref()
 }
 
+/// Choose the error after every own key failed.
+///
+/// A protected key returns `BadPassphrase` before decrypt or sign runs.
+/// Another own key can fail because it is not a recipient or its secret is
+/// missing, and that must not hide the locked key.
+fn own_key_operation_error(
+    saw_secret: bool,
+    saw_locked: bool,
+    passphrase: Option<&str>,
+    last_error: Option<String>,
+    no_secret: &str,
+    fallback: String,
+) -> String {
+    if !saw_secret {
+        return no_secret.to_string();
+    }
+    if saw_locked {
+        return if passphrase.is_some() {
+            "incorrect passphrase".into()
+        } else {
+            "This private key requires a passphrase.".into()
+        };
+    }
+    last_error.unwrap_or(fallback)
+}
+
 /// Shared decrypt logic: decrypt ciphertext, return plaintext.
 fn decrypt_impl(
     state: &AppState,
@@ -192,23 +218,16 @@ fn decrypt_impl(
         }
     }
 
-    if !saw_secret {
-        return Err(
-            "No private key for this message is loaded. In OPSEC mode only keys created or imported in this session can be used.".into(),
-        );
-    }
-    if saw_locked && last_error.is_none() {
-        return Err(if passphrase.is_some() {
-            "incorrect passphrase".into()
-        } else {
-            "This private key requires a passphrase.".into()
-        });
-    }
-    Err(last_error.unwrap_or_else(|| {
+    Err(own_key_operation_error(
+        saw_secret,
+        saw_locked,
+        passphrase,
+        last_error,
+        "No private key for this message is loaded. In OPSEC mode only keys created or imported in this session can be used.",
         "You don't have the private key needed to decrypt this message. \
          It may have been encrypted for a different key."
-            .into()
-    }))
+            .into(),
+    ))
 }
 
 /// Decrypt the current clipboard content.
@@ -307,19 +326,14 @@ fn sign_impl(
         }
     }
 
-    if !saw_secret {
-        return Err(
-            "No private key for signing is loaded. In OPSEC mode only keys created or imported in this session can be used.".into(),
-        );
-    }
-    if saw_locked && last_error.is_none() {
-        return Err(if passphrase.is_some() {
-            "incorrect passphrase".into()
-        } else {
-            "This private key requires a passphrase.".into()
-        });
-    }
-    Err(last_error.unwrap_or_else(|| "Failed to sign.".into()))
+    Err(own_key_operation_error(
+        saw_secret,
+        saw_locked,
+        passphrase,
+        last_error,
+        "No private key for signing is loaded. In OPSEC mode only keys created or imported in this session can be used.",
+        "Failed to sign.".into(),
+    ))
 }
 
 /// Shared verify logic: verify signed text against all keys in keyring.
@@ -772,6 +786,39 @@ mod tests {
         generate_and_store(&state, "Bystander", "bystander@test.com");
         let missing = decrypt_impl(&state, &ciphertext, None).unwrap_err();
         assert!(!missing.contains("passphrase"), "{missing}");
+    }
+
+    #[test]
+    fn locked_recipient_asks_for_passphrase_when_another_own_key_fails() {
+        // Keys are listed by name. The unlocked key is not a recipient, so it
+        // fails before and after the protected recipient is tried.
+        for (open_name, locked_name) in [("Alice", "Zoe"), ("Zoe", "Alice")] {
+            let (state, _tmp) = setup();
+            let _open =
+                generate_and_store(&state, open_name, &format!("{open_name}@lock-order.test"));
+            let locked = generate_and_store_with_passphrase(
+                &state,
+                locked_name,
+                &format!("{locked_name}@lock-order.test"),
+                Some("correct horse"),
+            );
+            let ciphertext = encrypt_impl(&state, "secret", &[locked]).unwrap();
+
+            let missing = decrypt_impl(&state, &ciphertext, None).unwrap_err();
+            assert!(
+                missing.contains("requires a passphrase"),
+                "{open_name} then {locked_name}: {missing}"
+            );
+
+            let wrong = decrypt_impl(&state, &ciphertext, Some("nope")).unwrap_err();
+            assert!(
+                wrong.contains("incorrect passphrase"),
+                "{open_name} then {locked_name}: {wrong}"
+            );
+
+            let opened = decrypt_impl(&state, &ciphertext, Some("correct horse")).unwrap();
+            assert_eq!(opened.plaintext, "secret");
+        }
     }
 
     #[test]

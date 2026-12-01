@@ -60,18 +60,62 @@ pub fn run(passphrase: Option<&str>) -> Result<()> {
         }
     }
 
-    if saw_locked && last_error.is_none() {
-        anyhow::bail!(if passphrase.is_some() {
-            "incorrect passphrase"
-        } else {
-            "this private key requires a passphrase"
-        });
-    }
     anyhow::bail!(
         "{}",
-        last_error.unwrap_or_else(|| format!(
-            "decryption failed: none of the {} private key(s) in the keyring could decrypt this message",
-            own_keys.len()
-        ))
+        decrypt_failure(saw_locked, passphrase, last_error, own_keys.len())
     )
+}
+
+/// A protected key returns `BadPassphrase` before decryption. Another own key
+/// failing (it is not a recipient, or its secret is missing) must not hide that.
+fn decrypt_failure(
+    saw_locked: bool,
+    passphrase: Option<&str>,
+    last_error: Option<String>,
+    key_count: usize,
+) -> String {
+    if saw_locked {
+        return if passphrase.is_some() {
+            "incorrect passphrase".into()
+        } else {
+            "this private key requires a passphrase".into()
+        };
+    }
+    last_error.unwrap_or_else(|| {
+        format!(
+            "decryption failed: none of the {key_count} private key(s) in the keyring could decrypt this message"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decrypt_failure;
+
+    #[test]
+    fn locked_key_is_not_hidden_by_another_keys_error() {
+        let message = decrypt_failure(
+            true,
+            None,
+            Some("no private key found that can decrypt this message".into()),
+            2,
+        );
+        assert_eq!(message, "this private key requires a passphrase");
+
+        let wrong = decrypt_failure(
+            true,
+            Some("nope"),
+            Some("no private key found that can decrypt this message".into()),
+            2,
+        );
+        assert_eq!(wrong, "incorrect passphrase");
+    }
+
+    #[test]
+    fn other_errors_remain_when_no_key_is_locked() {
+        let message = decrypt_failure(false, None, Some("missing secret".into()), 2);
+        assert_eq!(message, "missing secret");
+        let fallback = decrypt_failure(false, None, None, 2);
+        assert!(fallback.contains("2 private key"), "{fallback}");
+    }
 }
