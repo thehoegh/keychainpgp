@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { generateKeyPair, inspectKey } from "../lib/wasm";
+  import { generateKeyPair, inspectKey, splitImportedKey } from "../lib/wasm";
   import { listKeys, storeKey, deleteKey, type StoredKey } from "../lib/keystore";
   import { t } from "../lib/i18n.svelte";
 
@@ -67,10 +67,11 @@
     importing = true;
     try {
       const info = inspectKey(importData);
+      const split = splitImportedKey(importData);
       const name = info.user_ids[0]?.name ?? null;
       const email = info.user_ids[0]?.email ?? null;
-      const secretKey = info.has_secret_key ? new TextEncoder().encode(importData) : null;
-      await storeKey(info.fingerprint, name, email, importData, secretKey);
+      const secretKey = split.secret_key ? new TextEncoder().encode(split.secret_key) : null;
+      await storeKey(info.fingerprint, name, email, split.public_key, secretKey);
       await refresh();
       showImport = false;
       importData = "";

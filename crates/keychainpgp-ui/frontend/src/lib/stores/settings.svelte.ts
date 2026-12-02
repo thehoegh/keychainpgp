@@ -21,7 +21,7 @@ const defaults: Settings = {
   include_version_header: true,
   armor_comment: DEFAULT_ARMOR_COMMENT,
   locale: "auto",
-  proxy_url: "socks5://127.0.0.1:9050",
+  proxy_url: "socks5h://127.0.0.1:9050",
   proxy_enabled: false,
   proxy_preset: "tor",
   close_to_tray: false,

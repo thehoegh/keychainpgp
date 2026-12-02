@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `sequoia-openpgp` is 2.5.1 and `curve25519-dalek` is 5.1.0. Symmetric backup decryption applies the standard policy to Argon2 parameters
+- Decrypt accepts only a message whose outer layer is encryption. Verify returns the signed literal, and an outer notarization is not treated as authorship
+- A configured proxy is used for keyserver and WKD requests. Tor and Lokinet presets use `socks5h://`. WKD imports a certificate only when it binds the looked-up address
+- Private keys use the OS credential store on macOS, Windows, and Linux. The base64 file fallback is mode 0600 and is written when that store is unavailable. Android remains file-only
+- OPSEC keeps keys created or imported in the session in memory, including sync and backup imports. Keys already stored on disk are left in place and are not read. Clipboard monitoring follows its setting, and a scheduled clipboard clear still runs if the window quits
+- Sync no longer puts the passphrase in the QR carousel. A bundle's identity comes from the parsed certificate, and an existing own-key secret is not replaced
+- Encryption fails when any selected recipient is revoked or has no usable encryption key. Importing an existing certificate merges it. A local revocation is recorded even when every keyserver upload fails
+- The web build stores an imported public certificate without a private-key block. The web app on `thehoegh.github.io` shares IndexedDB with every other site on that origin
+- Android backup and device transfer exclude app data. Releases include `SHA256SUMS`. Desktop binaries are unsigned
+
 ### Added
 - Settings and CLI flags for the armor `Version` and `Comment` headers, including a custom comment
 - Compose can attach a public key from the keyring to the end of the message when encrypting

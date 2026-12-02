@@ -4,6 +4,7 @@
   import ModalContainer from "./ModalContainer.svelte";
   import { appStore } from "$lib/stores/app.svelte";
   import { clipboardStore } from "$lib/stores/clipboard.svelte";
+  import { writeClipboard } from "$lib/tauri";
   import { settingsStore } from "$lib/stores/settings.svelte";
   import * as m from "$lib/paraglide/messages.js";
 
@@ -33,7 +34,7 @@
   });
 
   async function copyPlaintext() {
-    await navigator.clipboard.writeText(plaintext);
+    await writeClipboard(plaintext);
     copied = true;
     setTimeout(() => (copied = false), 2000);
     clipboardStore.scheduleAutoClear();

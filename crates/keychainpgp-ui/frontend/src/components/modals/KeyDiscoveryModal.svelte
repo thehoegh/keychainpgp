@@ -5,6 +5,7 @@
   import { settingsStore } from "$lib/stores/settings.svelte";
   import {
     wkdLookup,
+    type WkdLookup,
     wkdFetchAndImport,
     keyserverSearch,
     fetchAndImportKey,
@@ -17,6 +18,7 @@
   interface SearchResult {
     key: DiscoveryResult | KeyInfo;
     source: string;
+    wkd?: { email: string; publicKey: string };
   }
 
   let query = $state("");
@@ -41,7 +43,7 @@
         return [] as DiscoveryResult[];
       });
 
-      let wkdPromise: Promise<KeyInfo | null> | undefined;
+      let wkdPromise: Promise<WkdLookup | null> | undefined;
       if (isEmail) {
         wkdPromise = wkdLookup(query.trim()).catch(() => null);
       }
@@ -54,9 +56,13 @@
       }));
 
       if (wkdResult) {
-        const exists = allResults.some((r) => r.key.fingerprint === wkdResult.fingerprint);
+        const exists = allResults.some((r) => r.key.fingerprint === wkdResult.key.fingerprint);
         if (!exists) {
-          allResults.push({ key: wkdResult, source: "WKD" });
+          allResults.push({
+            key: wkdResult.key,
+            source: "WKD",
+            wkd: { email: query.trim(), publicKey: wkdResult.public_key },
+          });
         }
       }
 
@@ -79,8 +85,8 @@
 
       let importedKey: KeyInfo;
 
-      if (result.source === "WKD" && result.key.email) {
-        importedKey = await wkdFetchAndImport(result.key.email);
+      if (result.wkd) {
+        importedKey = await wkdFetchAndImport(result.wkd.email, result.wkd.publicKey);
       } else {
         const allUrls = [
           settingsStore.settings.keyserver_url,

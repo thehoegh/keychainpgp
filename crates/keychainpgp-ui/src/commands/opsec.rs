@@ -6,6 +6,8 @@ use keychainpgp_core::types::ArmorHeaders;
 #[cfg(desktop)]
 use tauri::Manager;
 use tauri::{AppHandle, State};
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::state::AppState;
 
@@ -46,13 +48,7 @@ pub fn disable_opsec_mode(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     state.opsec_mode.store(false, Ordering::SeqCst);
-
-    // Zeroize and clear any RAM-only keys (force access even if mutex is poisoned)
-    let mut keys = state
-        .opsec_secret_keys
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    keys.clear();
+    state.clear_session_secrets();
 
     #[cfg(desktop)]
     if let Some(window) = app.get_webview_window("main") {
@@ -70,19 +66,19 @@ pub fn disable_opsec_mode(
 pub fn panic_wipe(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     tracing::warn!("OPSEC panic wipe triggered");
 
-    // Zeroize all in-memory secret keys (force access even if mutex is poisoned)
-    state
-        .opsec_secret_keys
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    state.clear_session_secrets();
 
-    // Clear passphrase cache
     state
         .passphrase_cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear_all();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    state.clear_armed_clipboard();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if state.take_clipboard_clear() {
+        let _ = app.clipboard().write_text(String::new());
+    }
 
     // Clear clipboard (desktop only)
     #[cfg(desktop)]

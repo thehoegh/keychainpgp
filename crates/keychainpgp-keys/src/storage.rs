@@ -34,6 +34,17 @@ pub struct KeyRecord {
 
 const KEY_COLUMNS: &str = "fingerprint, name, email, algorithm, created_at, expires_at, trust_level, is_own_key, is_revoked, alias, pgp_data";
 
+fn like_contains(query: &str) -> String {
+    let mut escaped = String::new();
+    for ch in query.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    format!("%{escaped}%")
+}
+
 fn column_names(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("PRAGMA table_info(keys)")?;
     let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -84,6 +95,7 @@ impl KeyStorage {
     /// Open or create the key storage database at the given path.
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
+        crate::credential::restrict_private_file(path)?;
         let storage = Self { conn };
         storage.initialize()?;
         Ok(storage)
@@ -181,13 +193,13 @@ impl KeyStorage {
 
     /// Search keys by alias, name, email, or fingerprint (case-insensitive partial match).
     pub fn search(&self, query: &str) -> Result<Vec<KeyRecord>> {
-        let pattern = format!("%{query}%");
+        let pattern = like_contains(query);
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {KEY_COLUMNS} FROM keys
-             WHERE alias LIKE ?1 COLLATE NOCASE
-                OR name LIKE ?1 COLLATE NOCASE
-                OR email LIKE ?1 COLLATE NOCASE
-                OR fingerprint LIKE ?1 COLLATE NOCASE
+             WHERE alias LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                OR name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                OR email LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                OR fingerprint LIKE ?1 ESCAPE '\\' COLLATE NOCASE
              ORDER BY is_own_key DESC, name ASC"
         ))?;
         let records = stmt
@@ -210,6 +222,26 @@ impl KeyStorage {
         let rows = self.conn.execute(
             "UPDATE keys SET is_revoked = ?1 WHERE fingerprint = ?2",
             params![revoked as i32, fingerprint],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Turn a public key into an own key without deleting the row.
+    ///
+    /// Trust is never lowered. Returns false when the fingerprint is missing
+    /// or the row is already an own key.
+    pub fn promote_own_key(
+        &self,
+        fingerprint: &str,
+        pgp_data: &[u8],
+        trust_level: i32,
+    ) -> Result<bool> {
+        let trust_level = trust_level.clamp(0, 2);
+        let rows = self.conn.execute(
+            "UPDATE keys
+             SET is_own_key = 1, pgp_data = ?1, trust_level = MAX(trust_level, ?2)
+             WHERE fingerprint = ?3 AND is_own_key = 0",
+            params![pgp_data, trust_level, fingerprint],
         )?;
         Ok(rows > 0)
     }
@@ -252,6 +284,17 @@ impl KeyStorage {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("keyring.db");
+        let _storage = KeyStorage::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     fn make_record(fingerprint: &str, name: &str, email: &str) -> KeyRecord {
         KeyRecord {
             fingerprint: fingerprint.to_string(),
@@ -292,6 +335,9 @@ mod tests {
         let results = storage.search("alice").unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].fingerprint, "AAAA");
+
+        assert!(storage.search("%").unwrap().is_empty());
+        assert!(storage.search("_").unwrap().is_empty());
     }
 
     #[test]

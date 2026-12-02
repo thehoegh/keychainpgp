@@ -8,7 +8,7 @@ ignore = [
 
     # crypto-bigint 0.5.5 — timing variability in constant-time operations
     # Fix requires >=0.7.6; elliptic-curve 0.13 (ecdsa/p256/p384/p521 via
-    # sequoia-openpgp crypto-rust backend) is pinned to 0.5, even in sequoia 2.4.2
+    # sequoia-openpgp crypto-rust backend) is pinned to 0.5, including sequoia 2.5.1
     "RUSTSEC-2026-0387",
 
     # quick-xml 0.37/0.38/0.39 — DoS on malicious XML (fix requires >=0.41.0)

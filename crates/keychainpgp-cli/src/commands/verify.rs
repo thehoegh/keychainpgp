@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result};
 use keychainpgp_core::{CryptoEngine, SequoiaEngine};
@@ -8,11 +8,27 @@ pub fn run(signer: &str) -> Result<()> {
     let engine = SequoiaEngine::new();
     let keyring = Keyring::open_default()?;
 
-    // Find the signer's public key by fingerprint or email
-    let signer_records = keyring.search_keys(signer)?;
-    let signer_record = signer_records
-        .first()
-        .with_context(|| format!("no key found matching '{signer}'"))?;
+    let query = signer.trim();
+    let keys = keyring.list_keys()?;
+    let signer_record = if let Some(key) = keys
+        .iter()
+        .find(|key| key.fingerprint.eq_ignore_ascii_case(query))
+    {
+        key.clone()
+    } else {
+        let mut by_email = keys
+            .into_iter()
+            .filter(|key| {
+                key.email
+                    .as_deref()
+                    .is_some_and(|email| email.eq_ignore_ascii_case(query))
+            })
+            .collect::<Vec<_>>();
+        if by_email.len() != 1 {
+            anyhow::bail!("no key found matching '{signer}'");
+        }
+        by_email.pop().expect("one matching key")
+    };
 
     // Read signed data from stdin (limit to 64 MB to prevent memory exhaustion)
     const MAX_INPUT: u64 = 64 * 1024 * 1024;
@@ -34,6 +50,9 @@ pub fn run(signer: &str) -> Result<()> {
                 if let Some(fp) = &result.signer_fingerprint {
                     eprintln!("Fingerprint: {fp}");
                 }
+                io::stdout()
+                    .write_all(&result.content)
+                    .context("failed to write signed content")?;
             } else {
                 eprintln!("BAD signature: verification failed");
                 std::process::exit(1);

@@ -1,12 +1,10 @@
 //! Tauri commands for encryption and decryption.
 
-use std::sync::atomic::Ordering;
-
 use serde::Serialize;
 use tauri::State;
 
 use keychainpgp_core::CryptoEngine;
-use secrecy::{ExposeSecret, SecretBox};
+use secrecy::ExposeSecret;
 
 use crate::state::AppState;
 
@@ -45,6 +43,9 @@ fn encrypt_impl(
             .get_key(fp)
             .map_err(|e| format!("Failed to look up key: {e}"))?
             .ok_or_else(|| format!("Key not found: {fp}"))?;
+        if record.is_revoked {
+            return Err(format!("no usable encryption key for {fp}"));
+        }
         let public_key = super::keys::public_key_armored(state, &record.pgp_data)?;
         recipient_keys.push(public_key.into_bytes());
     }
@@ -101,6 +102,69 @@ pub fn encrypt_text(
     })
 }
 
+/// Own keys that can be used for a secret-key operation.
+fn own_key_records(state: &AppState) -> Result<Vec<keychainpgp_keys::storage::KeyRecord>, String> {
+    let keyring = state
+        .keyring
+        .lock()
+        .map_err(|e| format!("Internal error: {e}"))?;
+    Ok(keyring
+        .list_keys()
+        .map_err(|e| format!("Failed to list keys: {e}"))?
+        .into_iter()
+        .filter(|key| key.is_own_key)
+        .collect())
+}
+
+fn cache_passphrase(state: &AppState, fingerprint: &str, passphrase: &str) {
+    if let Ok(mut cache) = state.passphrase_cache.lock() {
+        cache.store(fingerprint, passphrase.as_bytes());
+    }
+}
+
+fn passphrase_for<'a>(
+    state: &'a AppState,
+    fingerprint: &str,
+    supplied: Option<&'a str>,
+    cached: &'a mut Option<Vec<u8>>,
+) -> Option<&'a [u8]> {
+    if let Some(passphrase) = supplied {
+        return Some(passphrase.as_bytes());
+    }
+    *cached = state
+        .passphrase_cache
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(fingerprint).map(|bytes| bytes.to_vec()));
+    cached.as_deref()
+}
+
+/// Choose the error after every own key failed.
+///
+/// A protected key returns `BadPassphrase` before decrypt or sign runs.
+/// Another own key can fail because it is not a recipient or its secret is
+/// missing, and that must not hide the locked key.
+fn own_key_operation_error(
+    saw_secret: bool,
+    saw_locked: bool,
+    passphrase: Option<&str>,
+    last_error: Option<String>,
+    no_secret: &str,
+    fallback: String,
+) -> String {
+    if !saw_secret {
+        return no_secret.to_string();
+    }
+    if saw_locked {
+        return if passphrase.is_some() {
+            "incorrect passphrase".into()
+        } else {
+            "This private key requires a passphrase.".into()
+        };
+    }
+    last_error.unwrap_or(fallback)
+}
+
 /// Shared decrypt logic: decrypt ciphertext, return plaintext.
 fn decrypt_impl(
     state: &AppState,
@@ -115,83 +179,55 @@ fn decrypt_impl(
             .into());
     }
 
-    let keyring = state
-        .keyring
-        .lock()
-        .map_err(|e| format!("Internal error: {e}"))?;
-    let own_keys = keyring
-        .list_keys()
-        .map_err(|e| format!("Failed to list keys: {e}"))?
-        .into_iter()
-        .filter(|k| k.is_own_key)
-        .collect::<Vec<_>>();
-
+    let own_keys = own_key_records(state)?;
     if own_keys.is_empty() {
         return Err("You don't have any private keys. Generate or import a key first.".into());
     }
 
-    let is_opsec = state.opsec_mode.load(Ordering::SeqCst);
+    let mut saw_locked = false;
+    let mut saw_secret = false;
+    let mut last_error = None;
 
     for key_record in &own_keys {
-        let secret_key: SecretBox<Vec<u8>> = if is_opsec {
-            let opsec_keys = state
-                .opsec_secret_keys
-                .lock()
-                .map_err(|e| format!("Internal error: {e}"))?;
-            match opsec_keys.get(&key_record.fingerprint) {
-                Some(k) => SecretBox::new(Box::new((**k).clone())),
-                None => {
-                    // Also try the regular keyring (keys imported before OPSEC was enabled)
-                    match keyring.get_secret_key(&key_record.fingerprint) {
-                        Ok(sk) => sk,
-                        Err(_) => continue,
-                    }
-                }
-            }
-        } else {
-            match keyring.get_secret_key(&key_record.fingerprint) {
-                Ok(sk) => sk,
-                Err(_) => continue,
-            }
+        let secret_key = match state.secret_for(&key_record.fingerprint) {
+            Ok(secret_key) => secret_key,
+            Err(_) => continue,
         };
-
-        let cached = if passphrase.is_none() {
-            state
-                .passphrase_cache
-                .lock()
-                .ok()
-                .and_then(|c| c.get(&key_record.fingerprint).map(|b| b.to_vec()))
-        } else {
-            None
-        };
-        let pp = passphrase.map(|p| p.as_bytes()).or(cached.as_deref());
-
-        match state
-            .engine
-            .decrypt(ciphertext.as_bytes(), secret_key.expose_secret(), pp)
-        {
-            Ok(plaintext) => {
-                if let Some(p) = passphrase {
-                    if let Ok(mut cache) = state.passphrase_cache.lock() {
-                        cache.store(&key_record.fingerprint, p.as_bytes());
-                    }
+        saw_secret = true;
+        let mut cached = None;
+        let supplied = passphrase_for(state, &key_record.fingerprint, passphrase, &mut cached);
+        match state.engine.decrypt_with_secret(
+            ciphertext.as_bytes(),
+            secret_key.expose_secret(),
+            supplied,
+        ) {
+            Ok(operation) => {
+                if operation.used_passphrase
+                    && let Some(passphrase) = passphrase
+                {
+                    cache_passphrase(state, &key_record.fingerprint, passphrase);
                 }
-                let text = String::from_utf8_lossy(&plaintext).into_owned();
                 return Ok(DecryptResult {
                     success: true,
-                    plaintext: text,
+                    plaintext: String::from_utf8_lossy(&operation.output).into_owned(),
                     message: "Message decrypted successfully.".into(),
                 });
             }
-            Err(_) => continue,
+            Err(keychainpgp_core::Error::BadPassphrase) => saw_locked = true,
+            Err(error) => last_error = Some(error.to_string()),
         }
     }
 
-    Err(
+    Err(own_key_operation_error(
+        saw_secret,
+        saw_locked,
+        passphrase,
+        last_error,
+        "No private key for this message is loaded. In OPSEC mode only keys created or imported in this session can be used.",
         "You don't have the private key needed to decrypt this message. \
          It may have been encrypted for a different key."
             .into(),
-    )
+    ))
 }
 
 /// Decrypt the current clipboard content.
@@ -232,6 +268,8 @@ pub struct VerifyResultInfo {
     pub signer_fingerprint: Option<String>,
     pub trust_level: i32,
     pub message: String,
+    /// Literal bytes covered by the signature. Empty when the signature is not valid.
+    pub content: String,
 }
 
 /// Shared sign logic: sign plaintext, return armored signed text.
@@ -239,74 +277,63 @@ fn sign_impl(
     state: &AppState,
     plaintext: &str,
     passphrase: Option<&str>,
+    fingerprint: Option<&str>,
 ) -> Result<String, String> {
-    let keyring = state
-        .keyring
-        .lock()
-        .map_err(|e| format!("Internal error: {e}"))?;
-    let own_keys = keyring
-        .list_keys()
-        .map_err(|e| format!("Failed to list keys: {e}"))?
-        .into_iter()
-        .filter(|k| k.is_own_key)
-        .collect::<Vec<_>>();
+    let mut own_keys = own_key_records(state)?;
+    own_keys.retain(|key| !key.is_revoked);
+    if let Some(fingerprint) = fingerprint {
+        own_keys.retain(|key| key.fingerprint.eq_ignore_ascii_case(fingerprint));
+        if own_keys.is_empty() {
+            return Err(format!("Signing key not found: {fingerprint}"));
+        }
+    }
 
     if own_keys.is_empty() {
         return Err("You don't have any private keys. Generate or import a key first.".into());
     }
+    if fingerprint.is_none() && own_keys.len() > 1 {
+        return Err("Choose which key to sign with.".into());
+    }
 
-    let is_opsec = state.opsec_mode.load(Ordering::SeqCst);
+    let mut saw_locked = false;
+    let mut saw_secret = false;
+    let mut last_error = None;
 
     for key_record in &own_keys {
-        let secret_key: SecretBox<Vec<u8>> = if is_opsec {
-            let opsec_keys = state
-                .opsec_secret_keys
-                .lock()
-                .map_err(|e| format!("Internal error: {e}"))?;
-            match opsec_keys.get(&key_record.fingerprint) {
-                Some(k) => SecretBox::new(Box::new((**k).clone())),
-                None => match keyring.get_secret_key(&key_record.fingerprint) {
-                    Ok(sk) => sk,
-                    Err(_) => continue,
-                },
-            }
-        } else {
-            match keyring.get_secret_key(&key_record.fingerprint) {
-                Ok(sk) => sk,
-                Err(_) => continue,
-            }
+        let secret_key = match state.secret_for(&key_record.fingerprint) {
+            Ok(secret_key) => secret_key,
+            Err(_) => continue,
         };
-
-        let cached = if passphrase.is_none() {
-            state
-                .passphrase_cache
-                .lock()
-                .ok()
-                .and_then(|c| c.get(&key_record.fingerprint).map(|b| b.to_vec()))
-        } else {
-            None
-        };
-        let pp = passphrase.map(|p| p.as_bytes()).or(cached.as_deref());
-
-        match state
-            .engine
-            .sign(plaintext.as_bytes(), secret_key.expose_secret(), pp)
-        {
-            Ok(signed_data) => {
-                if let Some(p) = passphrase {
-                    if let Ok(mut cache) = state.passphrase_cache.lock() {
-                        cache.store(&key_record.fingerprint, p.as_bytes());
-                    }
+        saw_secret = true;
+        let mut cached = None;
+        let supplied = passphrase_for(state, &key_record.fingerprint, passphrase, &mut cached);
+        match state.engine.sign_with_secret(
+            plaintext.as_bytes(),
+            secret_key.expose_secret(),
+            supplied,
+        ) {
+            Ok(operation) => {
+                if operation.used_passphrase
+                    && let Some(passphrase) = passphrase
+                {
+                    cache_passphrase(state, &key_record.fingerprint, passphrase);
                 }
-
-                return String::from_utf8(signed_data)
+                return String::from_utf8(operation.output)
                     .map_err(|_| "Internal error: signed output is not valid text".to_string());
             }
-            Err(_) => continue,
+            Err(keychainpgp_core::Error::BadPassphrase) => saw_locked = true,
+            Err(error) => last_error = Some(error.to_string()),
         }
     }
 
-    Err("Failed to sign. Your key may require a passphrase.".into())
+    Err(own_key_operation_error(
+        saw_secret,
+        saw_locked,
+        passphrase,
+        last_error,
+        "No private key for signing is loaded. In OPSEC mode only keys created or imported in this session can be used.",
+        "Failed to sign.".into(),
+    ))
 }
 
 /// Shared verify logic: verify signed text against all keys in keyring.
@@ -327,10 +354,14 @@ fn verify_impl(state: &AppState, signed_text: &str) -> Result<VerifyResultInfo, 
             signer_fingerprint: None,
             trust_level: 0,
             message: "No keys in keyring to verify against.".into(),
+            content: String::new(),
         });
     }
 
     for key_record in &all_keys {
+        if key_record.is_revoked {
+            continue;
+        }
         let public_key = match super::keys::public_key_armored(state, &key_record.pgp_data) {
             Ok(public_key) => public_key,
             Err(_) => continue,
@@ -350,6 +381,7 @@ fn verify_impl(state: &AppState, signed_text: &str) -> Result<VerifyResultInfo, 
                         "Valid signature from {}.",
                         key_record.name.as_deref().unwrap_or("unknown")
                     ),
+                    content: String::from_utf8_lossy(&result.content).into_owned(),
                 });
             }
             _ => continue,
@@ -364,6 +396,7 @@ fn verify_impl(state: &AppState, signed_text: &str) -> Result<VerifyResultInfo, 
         trust_level: 0,
         message: "Signature could not be verified. The signer's key may not be in your keyring."
             .into(),
+        content: String::new(),
     })
 }
 
@@ -373,12 +406,18 @@ fn verify_impl(state: &AppState, signed_text: &str) -> Result<VerifyResultInfo, 
 pub fn sign_clipboard(
     state: State<'_, AppState>,
     passphrase: Option<String>,
+    fingerprint: Option<String>,
 ) -> Result<SignResult, String> {
     let clipboard_text = keychainpgp_clipboard::monitor::read_clipboard_text()
         .map_err(|e| format!("Could not read clipboard: {e}"))?
         .ok_or_else(|| "Your clipboard is empty. Copy some text first.".to_string())?;
 
-    let signed_text = sign_impl(&state, &clipboard_text, passphrase.as_deref())?;
+    let signed_text = sign_impl(
+        &state,
+        &clipboard_text,
+        passphrase.as_deref(),
+        fingerprint.as_deref(),
+    )?;
 
     keychainpgp_clipboard::monitor::write_clipboard_text(&signed_text)
         .map_err(|e| format!("Failed to write to clipboard: {e}"))?;
@@ -395,8 +434,9 @@ pub fn sign_text(
     state: State<'_, AppState>,
     text: String,
     passphrase: Option<String>,
+    fingerprint: Option<String>,
 ) -> Result<SignResult, String> {
-    let signed_text = sign_impl(&state, &text, passphrase.as_deref())?;
+    let signed_text = sign_impl(&state, &text, passphrase.as_deref(), fingerprint.as_deref())?;
 
     Ok(SignResult {
         success: true,
@@ -438,12 +478,14 @@ mod tests {
 
     use keychainpgp_core::types::{KeyGenOptions, UserId};
     use keychainpgp_keys::storage::KeyRecord;
-    use secrecy::ExposeSecret;
+    use secrecy::{ExposeSecret, SecretBox};
+    use std::sync::atomic::Ordering;
 
     /// Create an AppState backed by a temporary directory.
     fn setup() -> (AppState, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::initialize_with_dir(tmp.path()).unwrap();
+        state.keyring.lock().unwrap().set_portable(true);
         (state, tmp)
     }
 
@@ -545,7 +587,7 @@ mod tests {
         generate_and_store(&state, "Dave", "dave@test.com");
 
         let plaintext = "This message is authentic.";
-        let signed = sign_impl(&state, plaintext, None).unwrap();
+        let signed = sign_impl(&state, plaintext, None, None).unwrap();
         assert!(signed.contains("BEGIN PGP MESSAGE"));
 
         let result = verify_impl(&state, &signed).unwrap();
@@ -559,7 +601,7 @@ mod tests {
         generate_and_store_with_passphrase(&state, "Eve", "eve@test.com", Some("sign-passphrase"));
 
         let plaintext = "Signed with passphrase";
-        let signed = sign_impl(&state, plaintext, Some("sign-passphrase")).unwrap();
+        let signed = sign_impl(&state, plaintext, Some("sign-passphrase"), None).unwrap();
 
         let result = verify_impl(&state, &signed).unwrap();
         assert!(result.valid);
@@ -584,7 +626,8 @@ mod tests {
         let _fp_bob = generate_and_store(&state, "Bob2", "bob2@test.com");
 
         // Encrypt only for Alice
-        let ciphertext = encrypt_impl(&state, "For Alice only", &[fp_alice.clone()]).unwrap();
+        let ciphertext =
+            encrypt_impl(&state, "For Alice only", std::slice::from_ref(&fp_alice)).unwrap();
 
         // Delete Alice's key, keep only Bob's
         {
@@ -602,7 +645,7 @@ mod tests {
         let (state, _tmp) = setup();
         let fp_signer = generate_and_store(&state, "Signer", "signer@test.com");
 
-        let signed = sign_impl(&state, "Authentic message", None).unwrap();
+        let signed = sign_impl(&state, "Authentic message", None, None).unwrap();
 
         // Delete the signer key
         {
@@ -629,15 +672,15 @@ mod tests {
         let plaintext = "Confidential message from Sender to Recipient";
 
         // Encrypt for recipient
-        let ciphertext = encrypt_impl(&state, plaintext, &[fp_recipient.clone()]).unwrap();
+        let ciphertext =
+            encrypt_impl(&state, plaintext, std::slice::from_ref(&fp_recipient)).unwrap();
 
         // Recipient decrypts
         let decrypted = decrypt_impl(&state, &ciphertext, None).unwrap();
         assert!(decrypted.success);
         assert_eq!(decrypted.plaintext, plaintext);
 
-        // Sign by sender (sign_impl tries all own keys, sender's key should work)
-        let signed = sign_impl(&state, plaintext, None).unwrap();
+        let signed = sign_impl(&state, plaintext, None, Some(&fp_sender)).unwrap();
 
         // Verify signature
         let verified = verify_impl(&state, &signed).unwrap();
@@ -648,9 +691,163 @@ mod tests {
             let keyring = state.keyring.lock().unwrap();
             keyring.delete_key(&fp_sender).unwrap();
         }
-        let signed2 = sign_impl(&state, "Another message", None).unwrap();
+        let signed2 = sign_impl(&state, "Another message", None, None).unwrap();
         let verified2 = verify_impl(&state, &signed2).unwrap();
         assert!(verified2.valid);
         assert_eq!(verified2.signer_name.as_deref(), Some("Recipient"));
+    }
+
+    #[test]
+    fn test_verify_skips_a_revoked_signer() {
+        let (state, _tmp) = setup();
+        let fingerprint = generate_and_store(&state, "Revoked", "revoked@test.com");
+        let signed = sign_impl(&state, "hello", None, None).unwrap();
+        {
+            let keyring = state.keyring.lock().unwrap();
+            keyring.set_revoked(&fingerprint, true).unwrap();
+        }
+        let result = verify_impl(&state, &signed).unwrap();
+        assert!(!result.valid);
+        assert!(result.content.is_empty());
+    }
+
+    #[test]
+    fn opsec_decrypt_does_not_read_a_secret_already_on_disk() {
+        let (state, tmp) = setup();
+        let fingerprint = generate_and_store(&state, "Disk", "disk@test.com");
+        let ciphertext =
+            encrypt_impl(&state, "on disk", std::slice::from_ref(&fingerprint)).unwrap();
+        assert!(
+            tmp.path()
+                .join("secrets")
+                .join(format!("{fingerprint}.key"))
+                .exists()
+        );
+        state.opsec_mode.store(true, Ordering::SeqCst);
+        let error = decrypt_impl(&state, &ciphertext, None).unwrap_err();
+        assert!(error.contains("OPSEC"), "{error}");
+    }
+
+    #[test]
+    fn passphrase_is_cached_only_when_it_unlocked_the_key() {
+        let (state, _tmp) = setup();
+        let open = generate_and_store(&state, "Open", "open-cache@test.com");
+        let locked = generate_and_store_with_passphrase(
+            &state,
+            "Locked",
+            "locked-cache@test.com",
+            Some("correct horse"),
+        );
+
+        let wrong = sign_impl(&state, "hi", Some("nope"), Some(&locked)).unwrap_err();
+        assert!(wrong.contains("passphrase"), "{wrong}");
+        assert!(
+            state
+                .passphrase_cache
+                .lock()
+                .unwrap()
+                .get(&locked)
+                .is_none()
+        );
+
+        sign_impl(&state, "hi", Some("correct horse"), Some(&locked)).unwrap();
+        assert!(
+            state
+                .passphrase_cache
+                .lock()
+                .unwrap()
+                .get(&locked)
+                .is_some()
+        );
+        assert!(state.passphrase_cache.lock().unwrap().get(&open).is_none());
+
+        state.passphrase_cache.lock().unwrap().clear_all();
+        sign_impl(&state, "hi", Some("unused"), Some(&open)).unwrap();
+        assert!(state.passphrase_cache.lock().unwrap().get(&open).is_none());
+    }
+
+    #[test]
+    fn wrong_passphrase_and_wrong_key_are_different_errors() {
+        let (state, _tmp) = setup();
+        let locked = generate_and_store_with_passphrase(
+            &state,
+            "Locked",
+            "locked-err@test.com",
+            Some("correct horse"),
+        );
+        let ciphertext = encrypt_impl(&state, "secret", &[locked]).unwrap();
+        let wrong = decrypt_impl(&state, &ciphertext, Some("nope")).unwrap_err();
+        assert!(wrong.contains("incorrect passphrase"), "{wrong}");
+
+        let (state, _tmp) = setup();
+        let recipient = generate_and_store(&state, "Recipient", "recipient-err@test.com");
+        let ciphertext =
+            encrypt_impl(&state, "for them", std::slice::from_ref(&recipient)).unwrap();
+        state
+            .keyring
+            .lock()
+            .unwrap()
+            .delete_key(&recipient)
+            .unwrap();
+        generate_and_store(&state, "Bystander", "bystander@test.com");
+        let missing = decrypt_impl(&state, &ciphertext, None).unwrap_err();
+        assert!(!missing.contains("passphrase"), "{missing}");
+    }
+
+    #[test]
+    fn locked_recipient_asks_for_passphrase_when_another_own_key_fails() {
+        // Keys are listed by name. The unlocked key is not a recipient, so it
+        // fails before and after the protected recipient is tried.
+        for (open_name, locked_name) in [("Alice", "Zoe"), ("Zoe", "Alice")] {
+            let (state, _tmp) = setup();
+            let _open =
+                generate_and_store(&state, open_name, &format!("{open_name}@lock-order.test"));
+            let locked = generate_and_store_with_passphrase(
+                &state,
+                locked_name,
+                &format!("{locked_name}@lock-order.test"),
+                Some("correct horse"),
+            );
+            let ciphertext = encrypt_impl(&state, "secret", &[locked]).unwrap();
+
+            let missing = decrypt_impl(&state, &ciphertext, None).unwrap_err();
+            assert!(
+                missing.contains("requires a passphrase"),
+                "{open_name} then {locked_name}: {missing}"
+            );
+
+            let wrong = decrypt_impl(&state, &ciphertext, Some("nope")).unwrap_err();
+            assert!(
+                wrong.contains("incorrect passphrase"),
+                "{open_name} then {locked_name}: {wrong}"
+            );
+
+            let opened = decrypt_impl(&state, &ciphertext, Some("correct horse")).unwrap();
+            assert_eq!(opened.plaintext, "secret");
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_a_revoked_recipient_even_when_another_key_works() {
+        let (state, _tmp) = setup();
+        let usable = generate_and_store(&state, "Usable", "usable@test.com");
+        let revoked = generate_and_store(&state, "Revoked", "revoked-enc@test.com");
+        state
+            .keyring
+            .lock()
+            .unwrap()
+            .set_revoked(&revoked, true)
+            .unwrap();
+        let error = encrypt_impl(&state, "hello", &[usable, revoked]).unwrap_err();
+        assert!(error.contains("no usable encryption key"), "{error}");
+    }
+
+    #[test]
+    fn signing_with_several_keys_requires_a_fingerprint() {
+        let (state, _tmp) = setup();
+        generate_and_store(&state, "One", "one@test.com");
+        generate_and_store(&state, "Two", "two@test.com");
+        let error = sign_impl(&state, "hi", None, None).unwrap_err();
+        assert!(error.contains("Choose"), "{error}");
     }
 }

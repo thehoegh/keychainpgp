@@ -8,6 +8,8 @@ use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::encoding::{base64_decode, base64_encode};
+
 /// Custom serde: serialize `Vec<u8>` as base64 string, deserialize from either
 /// base64 string (v2) or number array (v1) for backward compatibility.
 mod serde_b64 {
@@ -124,7 +126,7 @@ const QR_PREFIX: &str = "KCPGP";
 /// Each data part has the format `KCPGP:<part>/<total>:<base64_chunk>`.
 /// Fountain parity parts use `KCPGP:F<i>+<j>/<total>:<base64_xor>`.
 pub fn split_for_qr(encrypted: &[u8]) -> Vec<String> {
-    split_for_qr_with_size(encrypted, QR_PART_SIZE)
+    split_for_qr_with_size(encrypted, QR_PART_SIZE).expect("the default QR part size is not zero")
 }
 
 /// Split encrypted data with a custom part size.
@@ -132,13 +134,16 @@ pub fn split_for_qr(encrypted: &[u8]) -> Vec<String> {
 /// Generates data parts followed by fountain parity parts (XOR of consecutive
 /// pairs) for redundancy. Parity parts allow recovering a missed data part
 /// if its pair was scanned successfully.
-pub fn split_for_qr_with_size(encrypted: &[u8], part_size: usize) -> Vec<String> {
+pub fn split_for_qr_with_size(encrypted: &[u8], part_size: usize) -> Result<Vec<String>, String> {
+    if part_size == 0 {
+        return Err("QR part size must be greater than zero".into());
+    }
     let encoded = base64_encode(encrypted);
     let chunks: Vec<&[u8]> = encoded.as_bytes().chunks(part_size).collect();
     let total = chunks.len();
 
     if total == 0 {
-        return vec![format!("{QR_PREFIX}:1/1:")];
+        return Ok(vec![format!("{QR_PREFIX}:1/1:")]);
     }
 
     // Data parts
@@ -185,7 +190,7 @@ pub fn split_for_qr_with_size(encrypted: &[u8], part_size: usize) -> Vec<String>
         }
     }
 
-    parts
+    Ok(parts)
 }
 
 /// Reassemble parts from QR scans back into encrypted data.
@@ -337,13 +342,19 @@ pub fn compress(data: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("compression failed: {e}"))
 }
 
+/// Largest bundle accepted after decompression.
+const MAX_DECOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
+
 /// Decompress deflate-compressed data.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = flate2::read::DeflateDecoder::new(data);
+    let mut decoder = flate2::read::DeflateDecoder::new(data).take(MAX_DECOMPRESSED_BYTES + 1);
     let mut buf = Vec::new();
     decoder
         .read_to_end(&mut buf)
         .map_err(|e| format!("decompression failed: {e}"))?;
+    if buf.len() as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err("decompressed bundle exceeds 32 MiB".into());
+    }
     Ok(buf)
 }
 
@@ -358,76 +369,6 @@ pub fn decompress_or_raw(data: &[u8]) -> Result<Vec<u8>, String> {
         // Compressed (v2 format)
         decompress(data)
     }
-}
-
-/// Encode bytes to base64 (standard alphabet with padding).
-pub fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
-}
-
-/// Decode base64 string to bytes.
-pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    fn val(c: u8) -> Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            b'=' => Ok(0),
-            _ => Err(format!("invalid base64 character: {}", c as char)),
-        }
-    }
-
-    let input = input.trim();
-    if input.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let bytes = input.as_bytes();
-    if bytes.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
-
-    let mut result = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        let c = val(chunk[2])?;
-        let d = val(chunk[3])?;
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-
-        result.push((triple >> 16) as u8);
-        if chunk[2] != b'=' {
-            result.push((triple >> 8) as u8);
-        }
-        if chunk[3] != b'=' {
-            result.push(triple as u8);
-        }
-    }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -520,8 +461,8 @@ mod tests {
     #[test]
     fn test_qr_custom_part_size() {
         let data: Vec<u8> = (0..1000).map(|i| (i % 256) as u8).collect();
-        let small = split_for_qr_with_size(&data, 100);
-        let large = split_for_qr_with_size(&data, 500);
+        let small = split_for_qr_with_size(&data, 100).unwrap();
+        let large = split_for_qr_with_size(&data, 500).unwrap();
 
         let small_data: Vec<_> = small.iter().filter(|p| !p.starts_with("KCPGP:F")).collect();
         let large_data: Vec<_> = large.iter().filter(|p| !p.starts_with("KCPGP:F")).collect();
@@ -715,5 +656,19 @@ mod tests {
         assert_eq!(restored.keys[1].fingerprint, "EEFF0011");
         assert!(restored.keys[0].secret_key.is_some());
         assert!(restored.keys[1].secret_key.is_none());
+    }
+
+    #[test]
+    fn part_size_zero_is_rejected() {
+        let error = split_for_qr_with_size(b"abc", 0).unwrap_err();
+        assert!(error.contains("zero"), "{error}");
+    }
+
+    #[test]
+    fn decompress_rejects_more_than_32_mib() {
+        let zeros = vec![0u8; 33 * 1024 * 1024];
+        let compressed = compress(&zeros).unwrap();
+        let error = decompress(&compressed).unwrap_err();
+        assert!(error.contains("32 MiB"), "{error}");
     }
 }

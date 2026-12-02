@@ -50,15 +50,6 @@
     initLocale(settingsStore.settings.locale);
 
     if (isDesktop()) {
-      clipboardStore.startPolling();
-
-      // Register panic wipe as global hotkey (works even when app is in background)
-      await registerPanicHotkey(async () => {
-        if (settingsStore.settings.opsec_mode) {
-          await panicWipe();
-        }
-      });
-
       // Window-scoped keyboard shortcuts (only active when app has focus)
       keydownHandler = (e: KeyboardEvent) => {
         if (e.ctrlKey && e.shiftKey) {
@@ -104,7 +95,8 @@
 
   onDestroy(() => {
     if (isDesktop()) {
-      unregisterPanicHotkey();
+      clipboardStore.stopPolling();
+      void unregisterPanicHotkey();
       unlistenTray?.();
       if (keydownHandler) window.removeEventListener("keydown", keydownHandler);
       unlistenUpload?.();
@@ -112,6 +104,27 @@
   });
 
   const showOnboarding = $derived(initialized && !keyStore.hasOwnKey);
+
+  let clipboardPolling = false;
+  $effect(() => {
+    if (!initialized || !isDesktop()) return;
+    const want = settingsStore.settings.clipboard_monitoring;
+    if (want === clipboardPolling) return;
+    clipboardPolling = want;
+    if (want) clipboardStore.startPolling();
+    else clipboardStore.stopPolling();
+  });
+
+  $effect(() => {
+    if (!initialized || !isDesktop()) return;
+    if (settingsStore.settings.opsec_mode) {
+      void registerPanicHotkey(async () => {
+        await panicWipe();
+      });
+    } else {
+      void unregisterPanicHotkey();
+    }
+  });
 </script>
 
 <main class="flex h-screen flex-col" class:safe-area-top={mobile}>

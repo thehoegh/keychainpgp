@@ -10,6 +10,7 @@ import wasmInit, {
   sign as _sign,
   verify as _verify,
   inspectKey as _inspectKey,
+  splitImportedKey as _splitImportedKey,
 } from "../../pkg/keychainpgp_wasm.js";
 
 export interface KeyPairResult {
@@ -22,6 +23,7 @@ export interface KeyPairResult {
 export interface VerifyResult {
   valid: boolean;
   signer_fingerprint: string | null;
+  content: string;
 }
 
 export interface UserIdInfo {
@@ -91,4 +93,13 @@ export function verify(signedData: string, signerKey: string): VerifyResult {
 
 export function inspectKey(keyData: string): CertInfo {
   return _inspectKey(keyData) as CertInfo;
+}
+
+export interface SplitImport {
+  public_key: string;
+  secret_key: string | null;
+}
+
+export function splitImportedKey(keyData: string): SplitImport {
+  return _splitImportedKey(keyData) as SplitImport;
 }

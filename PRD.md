@@ -181,11 +181,12 @@ Each key in the keyring displays:
 
 #### 2.1.4 Local Keyring Storage
 
-- Private keys are encrypted at rest using the OS credential storage:
-  - **Windows:** DPAPI (Data Protection API) via the `windows-credentials` or equivalent crate.
-  - **macOS:** Keychain Services via the `security-framework` crate.
-  - **Linux:** Secret Service API (GNOME Keyring / KDE Wallet) via the `keyring` crate, with fallback to a passphrase-encrypted file if no service is available.
-- Public keys are stored in a local SQLite database (`keyring.db`) within the application data directory.
+- Private keys are stored in the OS credential store when that store is available. The stored value is base64:
+  - **Windows:** Credential Manager.
+  - **macOS:** Keychain.
+  - **Linux:** Secret Service.
+- If the OS store is unavailable, the write fails, or portable mode is on, the private key is written as base64 to a file. On Unix that file is mode 0600. Android has no credential-store backend and uses the file only.
+- Public keys and metadata are stored in a local SQLite database (`keyring.db`) within the application data directory. The database file is mode 0600 on Unix and is not encrypted.
 - The keyring database is located at:
   - Windows: `%APPDATA%\KeychainPGP\keyring.db`
   - macOS: `~/Library/Application Support/com.keychainpgp.app/keyring.db`
@@ -380,11 +381,13 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 
 | Feature | Normal Mode | OPSEC Mode |
 |---------|-------------|------------|
-| Private key storage | OS credential store, on disk | RAM only; keys must be re-imported each session |
-| Clipboard after decrypt | Auto-clear in 30s | Auto-clear in 10s |
-| Decrypted text display | Scrollable text viewer | Non-selectable text, no copy button, view timeout |
-| Session data on quit | Cached passphrases cleared | All session data zeroized; temporary files overwritten |
-| Panic hotkey | Not available | `Ctrl+Shift+P` -- immediately wipes all in-memory keys, clears clipboard, closes application |
+| Private key storage | OS credential store, or a base64 file when that store is unavailable | Keys created or imported during the session stay in memory. Keys already on disk stay on disk and are not read or deleted |
+| Clipboard after decrypt | Auto-clear in 30s when auto-clear is on | Auto-clear in 10s |
+| Clipboard monitoring | On or off in settings. Continuous reads happen only while it is on | Same setting. OPSEC does not change it |
+| Network proxy | Used only when the proxy setting is on | Same setting. OPSEC does not enable a proxy |
+| Decrypted text display | Scrollable text viewer | Non-selectable text, view timeout. Copy goes through the app and is scheduled to clear |
+| Session data on quit | Cached passphrases cleared | In-memory session keys and the passphrase cache are wiped. Pre-existing secret files are not deleted |
+| Panic hotkey | Not registered | `Ctrl+Shift+P` while OPSEC is on. Wipes in-memory session keys, clears the clipboard, and closes the application |
 | Window title | "KeychainPGP" | Generic title (e.g., "Notes") or configurable |
 | Taskbar/Dock presence | Normal application icon | Hidden or generic icon |
 
@@ -392,12 +395,13 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 
 - A WebAssembly build of the core crypto module, usable in a browser without trusting a server.
 - The browser version handles key generation, encryption, and decryption entirely client-side.
-- No private keys ever leave the browser tab; they are stored in the Web Crypto API or IndexedDB with encryption.
+- An imported public certificate stored in IndexedDB has no private-key block. The secret is wrapped with an AES-GCM key that lives only in that page's memory and is lost on refresh.
+- IndexedDB is shared by every page on the origin. The public site on `thehoegh.github.io` therefore shares its stored key material with every other site on that host. A dedicated hostname is the follow-up. The wrapping key does not give the web build a private origin.
 - Use case: encrypted message composition on a shared or untrusted computer where installing software is not possible.
 
 ### 3.7 Anonymous Key Exchange
 
-- Optional integration with Tor (SOCKS5 proxy) for keyserver lookups and key uploads, preventing metadata leakage.
+- Optional SOCKS5 proxy for keyserver lookups and key uploads. The Tor and Lokinet presets use `socks5h://`. The proxy is used only when the proxy setting is on.
 - Optional Lokinet support as an alternative anonymity layer.
 - These features are opt-in, never default, to avoid fingerprinting users who enable them.
 
@@ -413,7 +417,7 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 
 **Mitigations:**
 - Auto-clear clipboard after a configurable delay.
-- In OPSEC mode, decrypted text is displayed in a non-copyable viewer window and never placed on the clipboard automatically.
+- In OPSEC mode, decrypted text is displayed in a non-selectable viewer. Copying it goes through the app, and the clipboard is cleared after 10 seconds.
 - Warn users on first launch that clipboard security depends on the host OS being uncompromised.
 - Future: Investigate OS-specific secure clipboard mechanisms (if any become available).
 
@@ -424,11 +428,11 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 **Description:** An attacker gains access to the private key material, either by stealing the keyring file from disk or by exploiting a vulnerability in the application.
 
 **Mitigations:**
-- Private keys are encrypted at rest using OS-provided credential storage (DPAPI, Keychain, Secret Service).
-- Private key material in memory is zeroized immediately after use via the `zeroize` crate.
-- The application does not write private keys to temporary files, logs, or crash dumps.
+- Private keys are stored in the OS credential store when it is available (Credential Manager, Keychain, Secret Service). Otherwise they are base64 files with mode 0600 on Unix. Android uses the file store.
+- Private key material in memory is zeroized on drop via the `zeroize` crate.
+- The application does not write private keys to logs.
 - Address space layout randomization (ASLR) and stack canaries are enabled in release builds.
-- OPSEC mode keeps keys in RAM only and zeroizes on exit.
+- OPSEC keeps keys created or imported in the session in memory and wipes them on exit. It does not read or delete secret files that were already on disk.
 
 #### Threat 3: Shoulder Surfing
 
@@ -445,11 +449,10 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 **Description:** An adversary with physical access to the device extracts data from disk, including deleted files, swap space, or hibernation images.
 
 **Mitigations:**
-- Private keys encrypted at rest (see Threat 2).
+- Private keys are stored as described in Threat 2. The file fallback is base64 with mode 0600, so full-disk encryption is what protects it at rest.
 - Sensitive buffers are zeroized in memory, reducing (but not eliminating) the window for swap-to-disk leakage.
-- Memory locking (`mlock`/`VirtualLock`) is used for buffers containing plaintext and passphrases to prevent paging to swap.
-- The application does not create temporary files containing plaintext or decrypted content.
-- OPSEC mode: all session data is stored in locked, zeroizable memory only.
+- The application does not write decrypted message text to a file.
+- OPSEC keeps keys created or imported in the session in memory. Secret files that were already on disk stay there.
 
 **Residual risk:** Swap and hibernation files are controlled by the OS. Users requiring protection against disk forensics should enable full-disk encryption (BitLocker, FileVault, LUKS) independently. KeychainPGP recommends this in its documentation but cannot enforce it.
 
@@ -459,7 +462,7 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 
 **Mitigations:**
 - Reproducible builds: any developer can reproduce the exact binary from source.
-- All release binaries are code-signed (Windows Authenticode, macOS notarization, Linux GPG-signed packages).
+- Each release publishes `SHA256SUMS` for the artifacts. Desktop binaries are unsigned. Android builds are signed.
 - Dependency auditing: `cargo-audit` and `cargo-vet` are integrated into CI.
 - Minimal dependency tree: avoid unnecessary crates; prefer well-audited, widely-used dependencies.
 - SBOM (Software Bill of Materials) published with each release.
@@ -472,11 +475,10 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 | Memory safety | Rust language guarantees; no `unsafe` blocks except where audited and justified (e.g., OS API FFI) |
 | Zeroization | All buffers containing private keys, passphrases, or plaintext use `zeroize::Zeroize` and are dropped via `zeroize::ZeroizeOnDrop` |
 | Constant-time operations | All cryptographic comparisons (MACs, fingerprints) use constant-time equality checks (`subtle` crate) |
-| OS credential storage | Private keys stored via DPAPI (Windows), Keychain (macOS), Secret Service (Linux) |
-| Memory locking | Sensitive buffers use `mlock` / `VirtualLock` to prevent paging to swap |
+| OS credential storage | Private keys stored via Credential Manager (Windows), Keychain (macOS), and Secret Service (Linux). A mode 0600 base64 file is the fallback, and the only store on Android |
 | No logging of secrets | Log framework explicitly excludes fields tagged as sensitive; log level is `info` by default with no plaintext or key material at any level |
 | Reproducible builds | Deterministic Rust compilation with pinned dependencies (`Cargo.lock` committed) |
-| Code signing | Release binaries signed; CI pipeline produces attestations |
+| Release integrity | `SHA256SUMS` is published with each release. Desktop binaries are unsigned. Android builds are signed |
 | Security audit | Mandatory third-party audit before v1.0 stable release |
 | Dependency vetting | `cargo-vet` and `cargo-audit` run on every CI build; new dependencies require justification |
 
@@ -934,8 +936,8 @@ No feature is degraded or unavailable when offline.
 
 - [ ] WASM build of `keychainpgp-core` for browser-based encryption.
 - [ ] Browser extension or standalone web app.
-- [ ] OPSEC mode implementation (RAM-only keys, panic hotkey, stealth UI).
-- [ ] Tor/Lokinet integration for anonymous keyserver access.
+- [ ] OPSEC mode (session keys stay in memory, panic hotkey). Keys already on disk are left in place and are not used. Stealth window title is separate.
+- [ ] Opt-in proxy for keyserver and WKD access. Tor and Lokinet presets use `socks5h://`. The proxy is not implied by OPSEC.
 - [ ] Third-party security audit.
 - [ ] v1.0 stable release.
 

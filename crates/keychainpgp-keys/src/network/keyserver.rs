@@ -30,19 +30,8 @@ pub struct KeyserverResult {
     pub key_data: Vec<u8>,
 }
 
-/// Build a reqwest client with optional SOCKS5 proxy support.
-fn build_client(timeout_secs: u64, proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
-    let mut builder =
-        reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
-
-    if let Some(proxy) = proxy_url {
-        let proxy = reqwest::Proxy::all(proxy).map_err(|e| format!("Invalid proxy URL: {e}"))?;
-        builder = builder.proxy(proxy).no_proxy();
-    }
-
-    builder
-        .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+fn http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+    super::http::build_http_client(15, proxy_url)
 }
 
 /// Search for keys on a keyserver by email or name.
@@ -53,20 +42,15 @@ pub async fn keyserver_search(
     keyserver_url: &str,
     proxy_url: Option<&str>,
 ) -> Result<Vec<KeyserverMatch>, String> {
-    let client = build_client(15, proxy_url)?;
-
-    let url = format!(
-        "{}/pks/lookup?search={}&op=index&options=mr",
-        keyserver_url.trim_end_matches('/'),
-        urlencoding(query)
-    );
+    let client = http_client(proxy_url)?;
+    let url = lookup_url(keyserver_url, query, "index")?;
 
     // Retry up to 2 times on 404 — HKP clusters can return inconsistent
     // results when load-balanced across nodes with different replication state.
     let max_attempts = 3;
     for attempt in 1..=max_attempts {
         let response = client
-            .get(&url)
+            .get(url.as_str())
             .send()
             .await
             .map_err(|e| format!("Keyserver search failed: {e}"))?;
@@ -79,16 +63,11 @@ pub async fn keyserver_search(
         }
 
         if !response.status().is_success() {
-            return Err(format!(
-                "Keyserver search failed with status: {}",
-                response.status()
-            ));
+            return Err(super::http::error_status(response).await);
         }
 
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("Failed to read keyserver response: {e}"))?;
+        let body = super::http::read_limited(response, super::http::KEY_BODY_LIMIT).await?;
+        let body = String::from_utf8_lossy(&body);
 
         return Ok(parse_mr_index(&body));
     }
@@ -108,37 +87,39 @@ pub async fn keyserver_fetch(
         ));
     }
 
-    let client = build_client(15, proxy_url)?;
-
-    let url = format!(
-        "{}/pks/lookup?search=0x{}&op=get&options=mr",
-        keyserver_url.trim_end_matches('/'),
-        fingerprint
-    );
+    let client = http_client(proxy_url)?;
+    let url = lookup_url(keyserver_url, &format!("0x{fingerprint}"), "get")?;
 
     let response = client
-        .get(&url)
+        .get(url.as_str())
         .send()
         .await
         .map_err(|e| format!("Keyserver fetch failed: {e}"))?;
 
     if !response.status().is_success() {
-        return Err(format!(
-            "Key not found or server error: {}",
-            response.status()
-        ));
+        return Err(super::http::error_status(response).await);
     }
 
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read keyserver response: {e}"))?;
+    let body = super::http::read_limited(response, super::http::KEY_BODY_LIMIT).await?;
+    let body = String::from_utf8_lossy(&body);
 
     if body.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
-        Ok(body.into_bytes())
+        Ok(body.into_owned().into_bytes())
     } else {
         Err("Response did not contain a valid PGP key block".into())
     }
+}
+
+fn lookup_url(keyserver_url: &str, query: &str, op: &str) -> Result<reqwest::Url, String> {
+    validate_keyserver_url(keyserver_url)?;
+    let base = keyserver_url.trim_end_matches('/');
+    let mut url = reqwest::Url::parse(&format!("{base}/pks/lookup"))
+        .map_err(|e| format!("Invalid keyserver URL: {e}"))?;
+    url.query_pairs_mut()
+        .append_pair("search", query)
+        .append_pair("op", op)
+        .append_pair("options", "mr");
+    Ok(url)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,17 +216,12 @@ async fn keyserver_upload_keys_openpgp_org(
         .await
         .map_err(|e| format!("Upload failed: {e}"))?;
 
-    let status = upload_resp.status();
-    let body = upload_resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read upload response body: {e}"))?;
-
-    tracing::debug!(?status, %body, "VKS upload response");
-
-    if !status.is_success() {
-        return Err(format!("Upload failed with status: {status}. Body: {body}"));
+    if !upload_resp.status().is_success() {
+        return Err(super::http::error_status(upload_resp).await);
     }
+    let body = super::http::read_limited(upload_resp, super::http::KEY_BODY_LIMIT).await?;
+    let body = String::from_utf8_lossy(&body);
+    tracing::debug!(%body, "VKS upload response");
 
     let upload_body: VksUploadResponse = parse_json_response(&body, "VKS upload").await?;
 
@@ -281,18 +257,15 @@ async fn keyserver_upload_keys_openpgp_org(
         .map_err(|e| format!("Verification email request failed: {e}"))?;
 
     let status = verify_resp.status();
-    let body = verify_resp
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read verification response body: {e}"))?;
-
-    tracing::debug!(?status, %body, "VKS verification request response");
-
     if !status.is_success() {
-        return Err(format!(
-            "Verification email request failed with status: {status}. Body: {body}"
-        ));
+        return Err(super::http::error_status(verify_resp).await);
     }
+    let body = super::http::read_limited(verify_resp, super::http::KEY_BODY_LIMIT).await?;
+    tracing::debug!(
+        ?status,
+        body = %String::from_utf8_lossy(&body),
+        "VKS verification request response"
+    );
 
     Ok(format!(
         "Key uploaded successfully. Verification email requested for {address_count} address(es)."
@@ -316,16 +289,15 @@ async fn keyserver_upload_generic(
 
     if let Ok(resp) = response {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        tracing::debug!("VKS upload status: {}, body: {}", status, body);
         if status.is_success() {
             return Ok("Key uploaded successfully. Check your email to verify.".into());
         }
+        tracing::debug!("{}", super::http::error_status(resp).await);
     }
 
     // Fall back to HKP upload.
     let hkp_url = format!("{}/pks/add", keyserver_url.trim_end_matches('/'));
-    let form_body = format!("keytext={}", urlencoding(key_text));
+    let form_body = super::http::form_encode(&[("keytext", key_text)]);
 
     let response = client
         .post(&hkp_url)
@@ -335,25 +307,16 @@ async fn keyserver_upload_generic(
         .await
         .map_err(|e| format!("Upload failed: {e}"))?;
 
-    let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Failed to read keyserver response: {e}"))?;
-
-    tracing::debug!("HKP upload status: {}, body: {}", status, body);
-
-    if status.is_success() {
+    if response.status().is_success() {
         Ok("Key uploaded successfully.".into())
     } else {
-        Err(format!(
-            "Upload failed with status: {status}. Response: {body}"
-        ))
+        Err(super::http::error_status(response).await)
     }
 }
 
-/// Validates and normalizes a keyserver URL.
-/// Prepends "https://" if no scheme is present.
+/// Accepts an `http` or `https` keyserver URL.
+///
+/// A host with no scheme is turned into `https://` by [`parse_keyserver_urls`].
 pub fn validate_keyserver_url(url: &str) -> Result<(), String> {
     if url.starts_with("http://") || url.starts_with("https://") {
         Ok(())
@@ -466,7 +429,7 @@ pub async fn keyserver_upload(
     keyserver_url: &str,
     proxy_url: Option<&str>,
 ) -> Result<String, String> {
-    let client = build_client(15, proxy_url)?;
+    let client = http_client(proxy_url)?;
     let key_text = String::from_utf8_lossy(key_data).into_owned();
 
     match detect_keyserver_kind(keyserver_url) {
@@ -477,22 +440,30 @@ pub async fn keyserver_upload(
     }
 }
 
-/// Simple percent-encoding for URL query parameters.
-fn urlencoding(input: &str) -> String {
-    let mut result = String::new();
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                result.push(byte as char);
+/// Split a comma-separated keyserver list.
+///
+/// A host with no scheme is treated as `https://`. Search, fetch, upload, and
+/// revocation publishing all use this so a bare host is not left as-is.
+pub fn parse_keyserver_urls(raw: &str) -> Result<Vec<String>, String> {
+    let urls: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.contains("://") {
+                entry.to_string()
+            } else {
+                format!("https://{entry}")
             }
-            b' ' => result.push('+'),
-            _ => {
-                result.push('%');
-                result.push_str(&format!("{byte:02X}"));
-            }
-        }
+        })
+        .collect();
+    if urls.is_empty() {
+        return Err("No keyservers configured".into());
     }
-    result
+    for url in &urls {
+        validate_keyserver_url(url)?;
+    }
+    Ok(urls)
 }
 
 #[cfg(test)]
@@ -622,6 +593,23 @@ mod tests {
         let mut out = verification_addresses(&status);
         out.sort();
         assert_eq!(out, vec!["a@example.com", "c@example.com"]);
+    }
+
+    #[test]
+    fn parse_keyserver_urls_adds_https_and_keeps_http() {
+        let urls = parse_keyserver_urls("keys.example, http://insecure.example").unwrap();
+        assert_eq!(
+            urls,
+            vec![
+                "https://keys.example".to_string(),
+                "http://insecure.example".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_keyserver_urls_rejects_an_empty_list() {
+        assert!(parse_keyserver_urls("  ,  ").is_err());
     }
 
     #[test]

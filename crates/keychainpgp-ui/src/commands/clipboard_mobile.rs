@@ -32,3 +32,17 @@ pub fn clear_clipboard(app: AppHandle) -> Result<(), String> {
         .write_text(String::new())
         .map_err(|e| format!("Failed to clear clipboard: {e}"))
 }
+
+/// Clear the clipboard after `delay_secs`, even if the window quits first.
+#[tauri::command]
+pub fn schedule_clipboard_clear(
+    app: AppHandle,
+    state: tauri::State<'_, crate::state::AppState>,
+    delay_secs: u64,
+) -> Result<(), String> {
+    let delay = std::time::Duration::from_secs(delay_secs.clamp(1, 3600));
+    state.arm_clipboard_clear(delay, move || {
+        let _ = app.clipboard().write_text(String::new());
+    });
+    Ok(())
+}

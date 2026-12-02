@@ -214,10 +214,10 @@ pub fn get_settings_internal(app: &AppHandle, state: &AppState) -> Settings {
     // In portable mode, read directly from the portable data dir
     if let Some(ref portable_dir) = state.portable_dir {
         let path = portable_dir.join(PORTABLE_SETTINGS_FILE);
-        if let Ok(data) = std::fs::read_to_string(&path) {
-            if let Ok(s) = serde_json::from_str::<Settings>(&data) {
-                return s;
-            }
+        if let Ok(data) = std::fs::read_to_string(&path)
+            && let Ok(s) = serde_json::from_str::<Settings>(&data)
+        {
+            return s;
         }
         return Settings::default();
     }

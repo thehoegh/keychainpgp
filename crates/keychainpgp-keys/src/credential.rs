@@ -1,21 +1,20 @@
-//! Secret key storage with OS credential store + file-based fallback.
+//! Secret key storage.
 //!
-//! Primary backend (tried first):
-//! - Windows: DPAPI via the `keyring` crate
-//! - macOS: Keychain Services via the `keyring` crate
-//! - Linux: Secret Service (GNOME Keyring / KDE Wallet) via the `keyring` crate
-//!
-//! Fallback backend (used when OS store is unavailable):
-//! - Encrypted files in `{data_dir}/secrets/` directory
+//! The OS credential store is written first when this build has a persistent
+//! backend (macOS Keychain, Windows Credential Manager, Linux Secret Service).
+//! Android and any other target whose `keyring` backend does not persist
+//! credentials use the file store only. The file is base64 with mode 0600 on
+//! Unix. It is not encrypted. It is written when portable mode is on, or when
+//! the OS store returns an error. A failed OS update deletes any OS entry for
+//! that fingerprint before the file is used, so an older OS secret cannot hide
+//! the file.
 
 use std::path::{Path, PathBuf};
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 use secrecy::SecretBox;
 use zeroize::Zeroize;
 
+use crate::encoding::{base64_decode, base64_encode};
 use crate::error::{Error, Result};
 
 const SERVICE_NAME: &str = "keychainpgp";
@@ -47,23 +46,35 @@ impl CredentialStore {
         self.portable = portable;
     }
 
-    /// Store a private key. Always stores to file (with restrictive permissions);
-    /// also tries OS credential store as a preferred retrieval source.
+    /// Store a private key in the OS credential store, or in the base64 file
+    /// when that store is not persistent or the write fails.
     pub fn store_secret_key(&self, fingerprint: &str, secret_key: &[u8]) -> Result<()> {
         Self::validate_fingerprint(fingerprint)?;
 
-        // Always store to file as reliable fallback (with restrictive permissions)
-        self.store_to_file(fingerprint, secret_key)?;
-
-        // Also try OS credential store for faster retrieval (skip in portable mode)
-        if !self.portable
-            && let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint)
-        {
-            let encoded = base64_encode(secret_key);
-            let _ = entry.set_secret(encoded.as_bytes());
+        if self.portable || !os_store_persists() {
+            return self.store_to_file(fingerprint, secret_key);
         }
 
-        Ok(())
+        let encoded = base64_encode(secret_key);
+        match keyring::Entry::new(SERVICE_NAME, fingerprint)
+            .and_then(|entry| entry.set_secret(encoded.as_bytes()))
+        {
+            Ok(()) => {
+                // The OS entry is the copy that will be read. Drop a file left
+                // by an earlier fallback so it cannot come back later.
+                let path = self.secret_key_path(fingerprint);
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(())
+            }
+            Err(_) => {
+                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint) {
+                    let _ = entry.delete_credential();
+                }
+                self.store_to_file(fingerprint, secret_key)
+            }
+        }
     }
 
     /// Retrieve a private key. Tries OS credential store first (unless portable),
@@ -75,7 +86,8 @@ impl CredentialStore {
         if !self.portable
             && let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint)
             && let Ok(mut encoded) = entry.get_secret()
-            && let Ok(decoded) = base64_decode(&encoded)
+            && let Ok(text) = std::str::from_utf8(&encoded)
+            && let Ok(decoded) = base64_decode(text)
         {
             encoded.zeroize();
             return Ok(SecretBox::new(Box::new(decoded)));
@@ -122,33 +134,9 @@ impl CredentialStore {
     pub fn store_revocation_cert(&self, fingerprint: &str, rev_cert: &[u8]) -> Result<()> {
         Self::validate_fingerprint(fingerprint)?;
         let path = self.secrets_dir.join(format!("{fingerprint}.rev"));
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|e| Error::CredentialStore {
-                    reason: format!("failed to write revocation cert: {e}"),
-                })?;
-            file.write_all(rev_cert)
-                .map_err(|e| Error::CredentialStore {
-                    reason: format!("failed to write revocation cert: {e}"),
-                })?;
-        }
-
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&path, rev_cert).map_err(|e| Error::CredentialStore {
-                reason: format!("failed to write revocation cert: {e}"),
-            })?;
-        }
-
-        Ok(())
+        write_private_file(&path, rev_cert).map_err(|e| Error::CredentialStore {
+            reason: format!("failed to write revocation cert: {e}"),
+        })
     }
 
     /// Retrieve a revocation certificate for the given key.
@@ -198,43 +186,10 @@ impl CredentialStore {
 
     fn store_to_file(&self, fingerprint: &str, secret_key: &[u8]) -> Result<()> {
         let path = self.secret_key_path(fingerprint);
-        let tmp_path = path.with_extension("key.tmp");
         let encoded = base64_encode(secret_key);
-
-        // Write to a temp file first, then atomically rename to prevent
-        // data loss on crash/power failure during write.
-        // On Unix, create with restrictive permissions (owner-only read/write)
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp_path)
-                .map_err(|e| Error::CredentialStore {
-                    reason: format!("failed to write secret key file: {e}"),
-                })?;
-            file.write_all(encoded.as_bytes())
-                .map_err(|e| Error::CredentialStore {
-                    reason: format!("failed to write secret key file: {e}"),
-                })?;
-        }
-
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&tmp_path, encoded.as_bytes()).map_err(|e| Error::CredentialStore {
-                reason: format!("failed to write secret key file: {e}"),
-            })?;
-        }
-
-        // Atomic rename: if this fails, the original file is untouched
-        std::fs::rename(&tmp_path, &path).map_err(|e| Error::CredentialStore {
-            reason: format!("failed to finalize secret key file: {e}"),
-        })?;
-
-        Ok(())
+        write_private_file(&path, encoded.as_bytes()).map_err(|e| Error::CredentialStore {
+            reason: format!("failed to write secret key file: {e}"),
+        })
     }
 
     fn load_from_file(&self, fingerprint: &str) -> Result<SecretBox<Vec<u8>>> {
@@ -243,7 +198,10 @@ impl CredentialStore {
             reason: format!("failed to read secret key file: {e}"),
         })?;
 
-        let decoded = base64_decode(&encoded).map_err(|e| Error::CredentialStore {
+        let text = std::str::from_utf8(&encoded).map_err(|e| Error::CredentialStore {
+            reason: format!("failed to decode secret key: {e}"),
+        })?;
+        let decoded = base64_decode(text).map_err(|e| Error::CredentialStore {
             reason: format!("failed to decode secret key: {e}"),
         })?;
 
@@ -252,68 +210,66 @@ impl CredentialStore {
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        result.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        result.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            result.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-        if chunk.len() > 2 {
-            result.push(CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-    result
+fn os_store_persists() -> bool {
+    use keyring::credential::CredentialPersistence;
+    matches!(
+        keyring::default::default_credential_builder().persistence(),
+        CredentialPersistence::UntilReboot | CredentialPersistence::UntilDelete
+    )
 }
 
-fn base64_decode(data: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    fn val(c: u8) -> std::result::Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            b'=' => Ok(0),
-            _ => Err(format!("invalid base64 character: {c}")),
-        }
+/// Write `bytes` to `path` as a new file with mode 0600 on Unix.
+///
+/// The bytes land in a temporary file in the same directory and are renamed
+/// into place. Used for secret keys, revocation certificates, private-key
+/// exports, and sync files.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut temporary = path.to_path_buf();
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("secret");
+    temporary.set_file_name(format!("{name}.tmp"));
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&temporary, bytes)?;
     }
 
-    let data: Vec<u8> = data
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if data.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
+    std::fs::rename(&temporary, path)
+}
 
-    let mut result = Vec::with_capacity(data.len() / 4 * 3);
-    for chunk in data.chunks(4) {
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        let c = val(chunk[2])?;
-        let d = val(chunk[3])?;
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        result.push(((triple >> 16) & 0xFF) as u8);
-        if chunk[2] != b'=' {
-            result.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if chunk[3] != b'=' {
-            result.push((triple & 0xFF) as u8);
-        }
+/// Set an existing file to mode 0600 on Unix.
+pub fn restrict_private_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        permissions.set_mode(0o600);
+        std::fs::set_permissions(path, permissions)?;
     }
-    Ok(result)
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -323,7 +279,8 @@ mod tests {
     #[test]
     fn test_file_fallback_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = CredentialStore::new(tmp.path()).unwrap();
+        let mut store = CredentialStore::new(tmp.path()).unwrap();
+        store.set_portable(true);
 
         let secret = b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nfake secret key data\n-----END PGP PRIVATE KEY BLOCK-----";
         store.store_to_file("ABCD1234", secret).unwrap();
@@ -338,7 +295,8 @@ mod tests {
     #[test]
     fn test_file_fallback_delete() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = CredentialStore::new(tmp.path()).unwrap();
+        let mut store = CredentialStore::new(tmp.path()).unwrap();
+        store.set_portable(true);
 
         store.store_to_file("ABCD1234", b"secret").unwrap();
         assert!(store.secret_key_path("ABCD1234").exists());
@@ -351,7 +309,97 @@ mod tests {
     fn test_base64_roundtrip() {
         let data = b"Hello, World! This is test data with special chars: \x00\xFF\x80";
         let encoded = base64_encode(data);
-        let decoded = base64_decode(encoded.as_bytes()).unwrap();
+        let decoded = base64_decode(&encoded).unwrap();
         assert_eq!(decoded, data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = CredentialStore::new(tmp.path()).unwrap();
+        store.set_portable(true);
+        store.store_secret_key("ABCD1234", b"secret").unwrap();
+        let mode = std::fs::metadata(store.secret_key_path("ABCD1234"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[derive(Debug)]
+    struct FailCredential;
+
+    impl keyring::credential::CredentialApi for FailCredential {
+        fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
+            Err(keyring::Error::PlatformFailure(Box::new(
+                std::io::Error::other("store unavailable"),
+            )))
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            Err(keyring::Error::NoEntry)
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            OS_DELETES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailBuilder;
+
+    impl keyring::credential::CredentialBuilderApi for FailBuilder {
+        fn build(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            Ok(Box::new(FailCredential))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn persistence(&self) -> keyring::credential::CredentialPersistence {
+            keyring::credential::CredentialPersistence::UntilDelete
+        }
+    }
+
+    struct RestoreDefaultBuilder;
+
+    impl Drop for RestoreDefaultBuilder {
+        fn drop(&mut self) {
+            keyring::set_default_credential_builder(keyring::default::default_credential_builder());
+        }
+    }
+
+    static OS_DELETES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn os_write_failure_stores_the_file_and_clears_the_os_entry() {
+        use secrecy::ExposeSecret;
+        use std::sync::atomic::Ordering;
+
+        let _restore = RestoreDefaultBuilder;
+        OS_DELETES.store(0, Ordering::SeqCst);
+        keyring::set_default_credential_builder(Box::new(FailBuilder));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(tmp.path()).unwrap();
+        store.store_secret_key("ABCD1234", b"secret").unwrap();
+        assert!(store.secret_key_path("ABCD1234").exists());
+        assert!(OS_DELETES.load(Ordering::SeqCst) >= 1);
+        let retrieved = store.get_secret_key("ABCD1234").unwrap();
+        assert_eq!(retrieved.expose_secret().as_slice(), b"secret");
     }
 }

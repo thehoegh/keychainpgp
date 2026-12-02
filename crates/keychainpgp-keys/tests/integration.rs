@@ -12,7 +12,8 @@ use secrecy::ExposeSecret;
 fn setup() -> (SequoiaEngine, Keyring, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let engine = SequoiaEngine::new();
-    let keyring = Keyring::open_at(tmp.path()).unwrap();
+    let mut keyring = Keyring::open_at(tmp.path()).unwrap();
+    keyring.set_portable(true);
     (engine, keyring, tmp)
 }
 
@@ -353,6 +354,33 @@ fn test_full_pipeline_generate_store_encrypt_sign_verify_decrypt() {
         .decrypt(&ciphertext, bob_sk.expose_secret(), None)
         .unwrap();
     assert_eq!(decrypted, message);
+}
+
+#[test]
+fn delete_keeps_the_row_when_the_secret_file_cannot_be_removed() {
+    let (_engine, keyring, tmp) = setup();
+    let fingerprint = "ABCD1234ABCD1234ABCD1234ABCD1234ABCD1234";
+    let record = KeyRecord {
+        fingerprint: fingerprint.to_string(),
+        name: Some("A".into()),
+        email: Some("a@example.com".into()),
+        algorithm: "Ed25519".into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        expires_at: None,
+        trust_level: 0,
+        is_own_key: false,
+        is_revoked: false,
+        alias: None,
+        pgp_data: b"not-a-key".to_vec(),
+    };
+    keyring.import_public_key(record).unwrap();
+    let secret = tmp
+        .path()
+        .join("secrets")
+        .join(format!("{fingerprint}.key"));
+    std::fs::create_dir(&secret).unwrap();
+    assert!(keyring.delete_key(fingerprint).is_err());
+    assert!(keyring.get_key(fingerprint).unwrap().is_some());
 }
 
 #[test]

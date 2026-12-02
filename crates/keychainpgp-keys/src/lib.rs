@@ -10,6 +10,7 @@
 //! - Key search by name, email, or fingerprint.
 
 pub mod credential;
+pub mod encoding;
 pub mod error;
 pub mod export;
 pub mod import;

@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 
 use anyhow::{Context, Result};
-use keychainpgp_core::{CryptoEngine, SequoiaEngine};
+use keychainpgp_core::SequoiaEngine;
 use keychainpgp_keys::Keyring;
 use secrecy::ExposeSecret;
 
@@ -35,26 +35,87 @@ pub fn run(passphrase: Option<&str>) -> Result<()> {
     }
 
     let passphrase_bytes = passphrase.map(|p| p.as_bytes());
+    let mut saw_locked = false;
+    let mut last_error = None;
 
     for key_record in &own_keys {
         let secret_key = match keyring.get_secret_key(&key_record.fingerprint) {
             Ok(sk) => sk,
-            Err(_) => continue,
+            Err(error) => {
+                last_error = Some(error.to_string());
+                continue;
+            }
         };
 
-        match engine.decrypt(&ciphertext, secret_key.expose_secret(), passphrase_bytes) {
-            Ok(plaintext) => {
+        match engine.decrypt_with_secret(&ciphertext, secret_key.expose_secret(), passphrase_bytes)
+        {
+            Ok(operation) => {
                 io::stdout()
-                    .write_all(&plaintext)
+                    .write_all(&operation.output)
                     .context("failed to write to stdout")?;
                 return Ok(());
             }
-            Err(_) => continue,
+            Err(keychainpgp_core::Error::BadPassphrase) => saw_locked = true,
+            Err(error) => last_error = Some(error.to_string()),
         }
     }
 
     anyhow::bail!(
-        "decryption failed: none of the {} private key(s) in the keyring could decrypt this message",
-        own_keys.len()
+        "{}",
+        decrypt_failure(saw_locked, passphrase, last_error, own_keys.len())
     )
+}
+
+/// A protected key returns `BadPassphrase` before decryption. Another own key
+/// failing (it is not a recipient, or its secret is missing) must not hide that.
+fn decrypt_failure(
+    saw_locked: bool,
+    passphrase: Option<&str>,
+    last_error: Option<String>,
+    key_count: usize,
+) -> String {
+    if saw_locked {
+        return if passphrase.is_some() {
+            "incorrect passphrase".into()
+        } else {
+            "this private key requires a passphrase".into()
+        };
+    }
+    last_error.unwrap_or_else(|| {
+        format!(
+            "decryption failed: none of the {key_count} private key(s) in the keyring could decrypt this message"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decrypt_failure;
+
+    #[test]
+    fn locked_key_is_not_hidden_by_another_keys_error() {
+        let message = decrypt_failure(
+            true,
+            None,
+            Some("no private key found that can decrypt this message".into()),
+            2,
+        );
+        assert_eq!(message, "this private key requires a passphrase");
+
+        let wrong = decrypt_failure(
+            true,
+            Some("nope"),
+            Some("no private key found that can decrypt this message".into()),
+            2,
+        );
+        assert_eq!(wrong, "incorrect passphrase");
+    }
+
+    #[test]
+    fn other_errors_remain_when_no_key_is_locked() {
+        let message = decrypt_failure(false, None, Some("missing secret".into()), 2);
+        assert_eq!(message, "missing secret");
+        let fallback = decrypt_failure(false, None, None, 2);
+        assert!(fallback.contains("2 private key"), "{fallback}");
+    }
 }

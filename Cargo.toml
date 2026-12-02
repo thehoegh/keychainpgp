@@ -28,13 +28,14 @@ keychainpgp-clipboard = { path = "crates/keychainpgp-clipboard" }
 # NOTE: allow-variable-time-crypto is required by the crypto-rust backend.
 # The timing side-channel risk is accepted: the main threat model is
 # data-at-rest / clipboard confidentiality, not network protocol attacks.
-sequoia-openpgp = { version = "2", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto", "compression-deflate"] }
+sequoia-openpgp = { version = "2.5", default-features = false, features = ["crypto-rust", "allow-experimental-crypto", "allow-variable-time-crypto", "compression-deflate"] }
 zeroize = { version = "1", features = ["derive"] }
 secrecy = { version = "0.10", features = ["serde"] }
 
 # Storage
 rusqlite = { version = "0.41", features = ["bundled"] }
-keyring = "3"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+base64 = "0.22"
 directories = "6"
 
 # Clipboard

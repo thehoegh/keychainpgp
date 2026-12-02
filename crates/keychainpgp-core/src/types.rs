@@ -105,19 +105,50 @@ impl fmt::Display for UserId {
 }
 
 /// The algorithm used by a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Generation only accepts [`KeyAlgorithm::Ed25519`] and [`KeyAlgorithm::Rsa`]
+/// with a size of 3072 or 4096. The other variants describe keys that were
+/// imported or fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyAlgorithm {
-    /// Ed25519 for signing, X25519 for encryption (modern default).
+    /// Ed25519.
     Ed25519,
-    /// RSA with the given bit size.
+    /// Ed448.
+    Ed448,
+    /// X25519.
+    X25519,
+    /// X448.
+    X448,
+    /// ECDSA over the named curve.
+    Ecdsa(String),
+    /// ECDH over the named curve.
+    Ecdh(String),
+    /// RSA encrypt-or-sign with the given bit length. Zero means the length is unknown.
     Rsa(u32),
+    /// RSA sign-only with the given bit length. Zero means the length is unknown.
+    RsaSign(u32),
+    /// RSA encrypt-only with the given bit length. Zero means the length is unknown.
+    RsaEncrypt(u32),
+    /// An algorithm this build does not name.
+    Unknown(String),
 }
 
 impl fmt::Display for KeyAlgorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ed25519 => write!(f, "Modern (Ed25519)"),
-            Self::Rsa(bits) => write!(f, "Classic (RSA-{bits})"),
+            Self::Ed25519 => write!(f, "Ed25519"),
+            Self::Ed448 => write!(f, "Ed448"),
+            Self::X25519 => write!(f, "X25519"),
+            Self::X448 => write!(f, "X448"),
+            Self::Ecdsa(curve) => write!(f, "ECDSA ({curve})"),
+            Self::Ecdh(curve) => write!(f, "ECDH ({curve})"),
+            Self::Rsa(0) => write!(f, "RSA"),
+            Self::Rsa(bits) => write!(f, "RSA-{bits}"),
+            Self::RsaSign(0) => write!(f, "RSA sign-only"),
+            Self::RsaSign(bits) => write!(f, "RSA sign-only ({bits})"),
+            Self::RsaEncrypt(0) => write!(f, "RSA encrypt-only"),
+            Self::RsaEncrypt(bits) => write!(f, "RSA encrypt-only ({bits})"),
+            Self::Unknown(name) => write!(f, "{name}"),
         }
     }
 }
@@ -228,10 +259,13 @@ impl CertInfo {
 /// The result of a signature verification.
 #[derive(Debug, Clone)]
 pub struct VerifyResult {
-    /// Whether the signature is valid.
+    /// Whether the signature over the literal data is valid.
     pub valid: bool,
     /// Fingerprint of the signing key, if identified.
     pub signer_fingerprint: Option<String>,
+    /// Literal bytes covered by the signature. Empty when `valid` is false,
+    /// so surrounding text is never presented as signed content.
+    pub content: Vec<u8>,
 }
 
 /// Options for key generation.

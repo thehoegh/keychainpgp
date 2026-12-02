@@ -69,6 +69,13 @@
           </div>
         {/if}
       </div>
+      <div class="space-y-1">
+        <p class="text-xs font-medium text-[var(--color-text-secondary)]">
+          {m.verify_signed_content()}
+        </p>
+        <pre
+          class="max-h-48 overflow-auto rounded-lg border border-[var(--color-border)] bg-[var(--color-bg-secondary)] p-3 font-mono text-sm break-words whitespace-pre-wrap">{result.content}</pre>
+      </div>
     {/if}
 
     <div class="flex justify-end">

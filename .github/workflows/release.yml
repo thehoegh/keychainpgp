@@ -178,11 +178,38 @@ jobs:
           path: artifacts
       - name: Display artifacts
         run: find artifacts -type f | sort
+      - name: Write checksums
+        working-directory: artifacts
+        run: |
+          # Release assets are uploaded by basename. Checksums must use those
+          # names so `sha256sum -c SHA256SUMS` matches the downloaded files.
+          stage=$(mktemp -d)
+          while IFS= read -r -d '' path; do
+            name=$(basename "$path")
+            if [ -e "$stage/$name" ]; then
+              echo "duplicate release asset name: $name" >&2
+              exit 1
+            fi
+            ln -s "$(realpath "$path")" "$stage/$name"
+          done < <(find . -type f ! -name SHA256SUMS -print0 | sort -z)
+          (
+            cd "$stage"
+            find . -type l -print0 | sort -z | xargs -0 -r sha256sum
+          ) | sed 's|  \./|  |' | LC_ALL=C sort -k2 > SHA256SUMS
+          if grep -q '/' SHA256SUMS; then
+            echo "checksum paths must be release asset basenames" >&2
+            cat SHA256SUMS >&2
+            exit 1
+          fi
+          rm -rf "$stage"
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          body: |
+            Desktop binaries are unsigned. SHA256SUMS is the integrity check.
           files: |
+            artifacts/SHA256SUMS
             artifacts/release-linux/**/*
             artifacts/release-linux-portable/**/*
             artifacts/release-macos/**/*

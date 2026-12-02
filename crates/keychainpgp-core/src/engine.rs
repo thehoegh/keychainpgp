@@ -48,7 +48,8 @@ pub trait CryptoEngine: Send + Sync {
     /// - `signed_data`: The signed message (cleartext or inline).
     /// - `signer_key`: ASCII-armored public key of the expected signer.
     ///
-    /// Returns verification result including validity and signer fingerprint.
+    /// Returns validity, the signer fingerprint, and the literal bytes that
+    /// were signed. Text outside the armor is not part of that literal.
     fn verify(&self, signed_data: &[u8], signer_key: &[u8]) -> Result<VerifyResult>;
 
     /// Parse a key (public or secret) and extract metadata.
