@@ -1487,10 +1487,10 @@ This section enumerates every artifact that constitutes a complete project hando
 keychainpgp/
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml                  # Linux build, test, lint, audit on every PR
+│   │   ├── ci.yml                  # Linux checks on every PR, on main, and weekly
 │   │   ├── checks.yml              # Shared check jobs; releases run them on Linux, Windows, macOS
-│   │   ├── release.yml             # Build release binaries + installers
-│   │   └── security-audit.yml      # Weekly dependency audit
+│   │   ├── release.yml             # Full checks, then release binaries and installers
+│   │   └── deploy-web.yml          # WASM web build
 │   ├── ISSUE_TEMPLATE/
 │   │   ├── bug_report.yml
 │   │   ├── feature_request.yml
