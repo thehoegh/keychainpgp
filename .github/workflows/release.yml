@@ -186,8 +186,8 @@ jobs:
   publish:
     name: Create GitHub Release
     needs: [checks, build-desktop, build-android]
-    # A manual rehearsal builds and checks the chosen branch without publishing.
-    if: github.ref_type == 'tag'
+    # A manual rehearsal builds and checks without publishing, including on a tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
