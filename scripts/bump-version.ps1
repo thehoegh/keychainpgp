@@ -48,9 +48,10 @@ $webPkg = $webPkg -replace '("version":\s*")[^"]+(")', "`${1}$Version`${2}"
 Set-Content web\package.json -Value $webPkg -NoNewline
 Write-Host "  Updated web package.json"
 
-# 5. Update Cargo.lock
+# 5. Update the workspace versions in Cargo.lock and leave other crates pinned.
 Write-Host "  Updating Cargo.lock..."
-cargo generate-lockfile --quiet 2>$null
+cargo update --workspace --quiet
+if ($LASTEXITCODE -ne 0) { throw "cargo update --workspace failed" }
 Write-Host "  Updated Cargo.lock"
 
 Write-Host ""
@@ -69,4 +70,5 @@ git push --tags
 
 Write-Host ""
 Write-Host "Done! Version v$Version tagged and pushed." -ForegroundColor Green
-Write-Host "The release will be created automatically by the release workflow after builds complete." -ForegroundColor Yellow
+Write-Host "The release workflow checks Linux, Windows and macOS, then publishes if the checks pass." -ForegroundColor Yellow
+Write-Host "Before tagging, rehearse with: gh workflow run release.yml --ref main" -ForegroundColor Yellow

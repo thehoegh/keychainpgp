@@ -19,6 +19,41 @@ use crate::error::{Error, Result};
 
 const SERVICE_NAME: &str = "keychainpgp";
 
+/// Install the platform credential store once. macOS uses the Keychain,
+/// Windows the Credential Manager, and other Unix systems the Secret Service.
+/// Android has no store here, so credentials stay in the file store.
+fn ensure_os_store() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new();
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new();
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        let store = zbus_secret_service_keyring_store::Store::new();
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        match store {
+            Ok(store) => keyring_core::set_default_store(store),
+            Err(err) => tracing::warn!("OS credential store unavailable: {err}"),
+        }
+    });
+}
+
+fn os_entry(fingerprint: &str) -> keyring_core::Result<keyring_core::Entry> {
+    ensure_os_store();
+    keyring_core::Entry::new(SERVICE_NAME, fingerprint)
+}
+
 /// Abstraction over secret key storage.
 ///
 /// Tries the OS credential store first, falls back to file-based storage.
@@ -56,9 +91,7 @@ impl CredentialStore {
         }
 
         let encoded = base64_encode(secret_key);
-        match keyring::Entry::new(SERVICE_NAME, fingerprint)
-            .and_then(|entry| entry.set_secret(encoded.as_bytes()))
-        {
+        match os_entry(fingerprint).and_then(|entry| entry.set_secret(encoded.as_bytes())) {
             Ok(()) => {
                 // The OS entry is the copy that will be read. Drop a file left
                 // by an earlier fallback so it cannot come back later.
@@ -69,7 +102,7 @@ impl CredentialStore {
                 Ok(())
             }
             Err(_) => {
-                if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint) {
+                if let Ok(entry) = os_entry(fingerprint) {
                     let _ = entry.delete_credential();
                 }
                 self.store_to_file(fingerprint, secret_key)
@@ -84,7 +117,7 @@ impl CredentialStore {
 
         // Try OS credential store first (skip in portable mode)
         if !self.portable
-            && let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint)
+            && let Ok(entry) = os_entry(fingerprint)
             && let Ok(mut encoded) = entry.get_secret()
             && let Ok(text) = std::str::from_utf8(&encoded)
             && let Ok(decoded) = base64_decode(text)
@@ -103,7 +136,7 @@ impl CredentialStore {
 
         // Try OS credential store (ignore errors, skip in portable mode)
         if !self.portable
-            && let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint)
+            && let Ok(entry) = os_entry(fingerprint)
         {
             let _ = entry.delete_credential();
         }
@@ -160,7 +193,7 @@ impl CredentialStore {
 
         // Check OS credential store (skip in portable mode)
         if !self.portable
-            && let Ok(entry) = keyring::Entry::new(SERVICE_NAME, fingerprint)
+            && let Ok(entry) = os_entry(fingerprint)
             && entry.get_secret().is_ok()
         {
             return true;
@@ -211,11 +244,14 @@ impl CredentialStore {
 }
 
 fn os_store_persists() -> bool {
-    use keyring::credential::CredentialPersistence;
-    matches!(
-        keyring::default::default_credential_builder().persistence(),
-        CredentialPersistence::UntilReboot | CredentialPersistence::UntilDelete
-    )
+    use keyring_core::CredentialPersistence;
+    ensure_os_store();
+    keyring_core::get_default_store().is_some_and(|store| {
+        matches!(
+            store.persistence(),
+            CredentialPersistence::UntilReboot | CredentialPersistence::UntilDelete
+        )
+    })
 }
 
 /// Write `bytes` to `path` as a new file with mode 0600 on Unix.
@@ -332,20 +368,30 @@ mod tests {
     #[derive(Debug)]
     struct FailCredential;
 
-    impl keyring::credential::CredentialApi for FailCredential {
-        fn set_secret(&self, _: &[u8]) -> keyring::Result<()> {
-            Err(keyring::Error::PlatformFailure(Box::new(
+    impl keyring_core::api::CredentialApi for FailCredential {
+        fn set_secret(&self, _: &[u8]) -> keyring_core::Result<()> {
+            Err(keyring_core::Error::PlatformFailure(Box::new(
                 std::io::Error::other("store unavailable"),
             )))
         }
 
-        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
-            Err(keyring::Error::NoEntry)
+        fn get_secret(&self) -> keyring_core::Result<Vec<u8>> {
+            Err(keyring_core::Error::NoEntry)
         }
 
-        fn delete_credential(&self) -> keyring::Result<()> {
+        fn delete_credential(&self) -> keyring_core::Result<()> {
             OS_DELETES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        }
+
+        fn get_credential(
+            &self,
+        ) -> keyring_core::Result<Option<std::sync::Arc<keyring_core::Credential>>> {
+            Ok(None)
+        }
+
+        fn get_specifiers(&self) -> Option<(String, String)> {
+            None
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
@@ -354,32 +400,42 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FailBuilder;
+    struct FailStore;
 
-    impl keyring::credential::CredentialBuilderApi for FailBuilder {
+    impl keyring_core::api::CredentialStoreApi for FailStore {
+        fn vendor(&self) -> String {
+            "fail-store".to_string()
+        }
+
+        fn id(&self) -> String {
+            "fail-store".to_string()
+        }
+
         fn build(
             &self,
-            _: Option<&str>,
             _: &str,
             _: &str,
-        ) -> keyring::Result<Box<keyring::credential::Credential>> {
-            Ok(Box::new(FailCredential))
+            _: Option<&std::collections::HashMap<&str, &str>>,
+        ) -> keyring_core::Result<keyring_core::Entry> {
+            Ok(keyring_core::Entry::new_with_credential(
+                std::sync::Arc::new(FailCredential),
+            ))
         }
 
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
 
-        fn persistence(&self) -> keyring::credential::CredentialPersistence {
-            keyring::credential::CredentialPersistence::UntilDelete
+        fn persistence(&self) -> keyring_core::CredentialPersistence {
+            keyring_core::CredentialPersistence::UntilDelete
         }
     }
 
-    struct RestoreDefaultBuilder;
+    struct RestoreDefaultStore;
 
-    impl Drop for RestoreDefaultBuilder {
+    impl Drop for RestoreDefaultStore {
         fn drop(&mut self) {
-            keyring::set_default_credential_builder(keyring::default::default_credential_builder());
+            keyring_core::unset_default_store();
         }
     }
 
@@ -390,9 +446,10 @@ mod tests {
         use secrecy::ExposeSecret;
         use std::sync::atomic::Ordering;
 
-        let _restore = RestoreDefaultBuilder;
+        let _restore = RestoreDefaultStore;
         OS_DELETES.store(0, Ordering::SeqCst);
-        keyring::set_default_credential_builder(Box::new(FailBuilder));
+        ensure_os_store();
+        keyring_core::set_default_store(std::sync::Arc::new(FailStore));
 
         let tmp = tempfile::tempdir().unwrap();
         let store = CredentialStore::new(tmp.path()).unwrap();

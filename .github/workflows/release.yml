@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Rehearsal: builds and checks run, but nothing is published.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +13,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Publishing waits for the full check set on Linux, Windows and macOS.
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+    with:
+      os: '["ubuntu-latest","windows-latest","macos-latest"]'
+
   build-desktop:
     name: Desktop (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -41,7 +51,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Build Tauri app
         run: npx @tauri-apps/cli build
         working-directory: crates/keychainpgp-ui
@@ -71,7 +81,9 @@ jobs:
         if: matrix.platform == 'windows'
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           mkdir -p portable/KeychainPGP-portable
           cp target/release/keychainpgp-ui.exe portable/KeychainPGP-portable/KeychainPGP.exe
           touch portable/KeychainPGP-portable/.portable
@@ -86,7 +98,9 @@ jobs:
       - name: Create Linux portable tarball
         if: matrix.platform == 'linux'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           mkdir -p portable/KeychainPGP-portable
           cp target/release/keychainpgp-ui portable/KeychainPGP-portable/KeychainPGP
           chmod +x portable/KeychainPGP-portable/KeychainPGP
@@ -128,7 +142,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Decode keystore
         run: echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > gen/android/keystore.jks
         working-directory: crates/keychainpgp-ui
@@ -149,7 +163,9 @@ jobs:
       - name: Rename APKs
         run: |
           APK_DIR="crates/keychainpgp-ui/gen/android/app/build/outputs/apk"
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           for abi_dir in "$APK_DIR"/*/release; do
             abi=$(basename "$(dirname "$abi_dir")")
             for apk in "$abi_dir"/*.apk; do
@@ -169,7 +185,9 @@ jobs:
 
   publish:
     name: Create GitHub Release
-    needs: [build-desktop, build-android]
+    needs: [checks, build-desktop, build-android]
+    # A manual rehearsal builds and checks without publishing, including on a tag.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

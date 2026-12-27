@@ -43,8 +43,8 @@ echo "  Updated frontend package.json"
 sed -i.bak -E 's/("version": ")[^"]+(")/\1'"$NEW_VERSION"'\2/' web/package.json && rm -f web/package.json.bak
 echo "  Updated web package.json"
 
-# 5. Update Cargo.lock
-cargo generate-lockfile --quiet 2>/dev/null || true
+# 5. Update the workspace versions in Cargo.lock and leave other crates pinned.
+cargo update --workspace --quiet
 echo "  Updated Cargo.lock"
 
 echo ""
@@ -62,4 +62,5 @@ git push && git push --tags
 
 echo ""
 echo "Done! Version v$NEW_VERSION tagged and pushed."
-echo "The release will be created automatically by the release workflow after builds complete."
+echo "The release workflow checks Linux, Windows and macOS, then publishes if the checks pass."
+echo "Before tagging, rehearse with: gh workflow run release.yml --ref main"

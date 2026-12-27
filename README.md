@@ -155,7 +155,7 @@ cargo build --release -p keychainpgp-cli
 ### Development
 
 ```bash
-# Install git hooks (pre-commit: fmt + clippy, pre-push: tests)
+# Install git hooks (pre-commit: fmt + clippy, pre-push: frontend and Rust checks)
 ./scripts/install-hooks.sh      # Linux / macOS / Git Bash
 .\scripts\install-hooks.ps1     # PowerShell
 

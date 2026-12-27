@@ -1,145 +1,29 @@
 name: CI
 
+# Pull requests and main run the checks on Linux only. Windows and macOS are
+# covered by the release workflow and by a manual run of checks.yml.
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly, so new RustSec advisories show up without a pull request.
+    - cron: "17 6 * * 1"
 
-env:
-  CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+permissions:
+  contents: read
+
+concurrency:
+  # Pull requests share a group so a newer push replaces the older run.
+  # Main pushes and the weekly schedule each use the run id, so a pending
+  # run is never dropped when another starts in the same ref.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # ── Lint & Test (every push and PR) ─────────────────────────
-
-  check:
-    name: Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
-      - run: cargo check --workspace --all-targets --exclude keychainpgp-wasm --exclude keychainpgp-ui
-
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Install system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
-      - run: cargo test --workspace --exclude keychainpgp-ui
-
-  test-ui:
-    name: Test UI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/keychainpgp-ui/frontend/package-lock.json
-      - name: Install system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
-      - name: Build frontend
-        run: |
-          npm ci
-          npx paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
-          npm run build
-        working-directory: crates/keychainpgp-ui/frontend
-      - run: cargo clippy -p keychainpgp-ui --all-targets -- -D warnings
-      - run: cargo test -p keychainpgp-ui
-
-  clippy:
-    name: Clippy
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
-      - run: cargo clippy --workspace --all-targets --exclude keychainpgp-wasm --exclude keychainpgp-ui -- -D warnings
-
-  fmt:
-    name: Format
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  check-wasm:
-    name: Check WASM
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: wasm
-      - run: cargo check -p keychainpgp-wasm --target wasm32-unknown-unknown
-
-  audit:
-    name: Security Audit
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-      - run: cargo audit
-
-  frontend:
-    name: Frontend
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: crates/keychainpgp-ui/frontend/package-lock.json
-      - run: npm ci
-        working-directory: crates/keychainpgp-ui/frontend
-      - name: Generate paraglide i18n
-        run: npx paraglide-js compile --project ./project.inlang --outdir ./src/lib/paraglide
-        working-directory: crates/keychainpgp-ui/frontend
-      - run: npm run test:unit
-        working-directory: crates/keychainpgp-ui/frontend
-      - run: npm run check
-        working-directory: crates/keychainpgp-ui/frontend
-      - run: npm run build
-        working-directory: crates/keychainpgp-ui/frontend
+  checks:
+    uses: ./.github/workflows/checks.yml
+    with:
+      os: '["ubuntu-latest"]'

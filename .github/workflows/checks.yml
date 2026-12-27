@@ -1,0 +1,78 @@
+name: Checks
+
+# The full check set, shared by CI (Linux only) and the release (every desktop
+# OS). Every command lives in scripts/check.sh, which contributors and the
+# pre-PR checks on The Forge run too.
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: JSON array of runner labels to verify on
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      os:
+        description: JSON array of runner labels to verify on
+        type: string
+        default: '["ubuntu-latest","windows-latest","macos-latest"]'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      # rust-toolchain.toml picks the version, components and targets.
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/keychainpgp-ui/frontend/package-lock.json
+
+      - name: Install system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
+
+      - name: Frontend and Rust checks
+        shell: bash
+        run: ./scripts/check.sh frontend rust
+
+      - name: WASM check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: ./scripts/check.sh wasm
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      # Prebuilt binary; compiling cargo-audit took about 4 minutes.
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit
+      - shell: bash
+        run: ./scripts/check.sh audit
