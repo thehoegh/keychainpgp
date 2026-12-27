@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Rehearsal: builds and checks run, but nothing is published.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +13,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Publishing waits for the full check set on Linux, Windows and macOS.
+  checks:
+    uses: ./.github/workflows/checks.yml
+    permissions:
+      contents: read
+    with:
+      os: '["ubuntu-latest","windows-latest","macos-latest"]'
+
   build-desktop:
     name: Desktop (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
@@ -41,7 +51,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Build Tauri app
         run: npx @tauri-apps/cli build
         working-directory: crates/keychainpgp-ui
@@ -128,7 +138,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libdbus-1-dev
       - name: Decode keystore
         run: echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > gen/android/keystore.jks
         working-directory: crates/keychainpgp-ui
@@ -169,7 +179,9 @@ jobs:
 
   publish:
     name: Create GitHub Release
-    needs: [build-desktop, build-android]
+    needs: [checks, build-desktop, build-android]
+    # A manual rehearsal builds and checks the chosen branch without publishing.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
