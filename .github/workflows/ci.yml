@@ -16,8 +16,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  # A newer push replaces an older pull request run. Runs on main always finish.
+  # Pull requests share a group so a newer push replaces the older run.
+  # Main pushes and the weekly schedule each use the run id, so a pending
+  # run is never dropped when another starts in the same ref.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
