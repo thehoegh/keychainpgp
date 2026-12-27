@@ -463,7 +463,7 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 **Mitigations:**
 - Reproducible builds: any developer can reproduce the exact binary from source.
 - Each release publishes `SHA256SUMS` for the artifacts. Desktop binaries are unsigned. Android builds are signed.
-- Dependency auditing: `cargo-audit` and `cargo-vet` are integrated into CI.
+- Dependency auditing: `cargo-audit` runs in CI on every pull request, on `main`, and weekly.
 - Minimal dependency tree: avoid unnecessary crates; prefer well-audited, widely-used dependencies.
 - SBOM (Software Bill of Materials) published with each release.
 - Signed Git tags for all releases.
@@ -480,7 +480,7 @@ A hardened operating mode for high-risk users, activated via Settings or a toggl
 | Reproducible builds | Deterministic Rust compilation with pinned dependencies (`Cargo.lock` committed) |
 | Release integrity | `SHA256SUMS` is published with each release. Desktop binaries are unsigned. Android builds are signed |
 | Security audit | Mandatory third-party audit before v1.0 stable release |
-| Dependency vetting | `cargo-vet` and `cargo-audit` run on every CI build; new dependencies require justification |
+| Dependency vetting | `cargo-audit` runs on every CI build; new dependencies require justification |
 
 ### 4.3 Cryptographic Standards
 
@@ -1487,7 +1487,8 @@ This section enumerates every artifact that constitutes a complete project hando
 keychainpgp/
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml                  # Build, test, lint, audit on every PR
+│   │   ├── ci.yml                  # Linux build, test, lint, audit on every PR
+│   │   ├── checks.yml              # Shared check jobs; releases run them on Linux, Windows, macOS
 │   │   ├── release.yml             # Build release binaries + installers
 │   │   └── security-audit.yml      # Weekly dependency audit
 │   ├── ISSUE_TEMPLATE/

@@ -1,11 +1,10 @@
 #!/bin/sh
-# Pre-push hook: run Rust tests before pushing to remote.
-# UI tests are covered by CI + branch protection rules.
+# Pre-push hook: frontend and Rust checks (scripts/check.sh).
+# The WASM check and cargo audit run in CI.
 
-export PATH="$HOME/.cargo/bin:$PATH"
 set -e
 
-echo "==> Running cargo test (workspace, excluding UI)..."
-cargo test --workspace --exclude keychainpgp-ui
+root="$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$PATH"
 
-echo "==> All pre-push checks passed."
+exec "$root/scripts/check.sh" frontend rust
