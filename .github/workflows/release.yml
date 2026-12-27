@@ -81,7 +81,9 @@ jobs:
         if: matrix.platform == 'windows'
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           mkdir -p portable/KeychainPGP-portable
           cp target/release/keychainpgp-ui.exe portable/KeychainPGP-portable/KeychainPGP.exe
           touch portable/KeychainPGP-portable/.portable
@@ -96,7 +98,9 @@ jobs:
       - name: Create Linux portable tarball
         if: matrix.platform == 'linux'
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           mkdir -p portable/KeychainPGP-portable
           cp target/release/keychainpgp-ui portable/KeychainPGP-portable/KeychainPGP
           chmod +x portable/KeychainPGP-portable/KeychainPGP
@@ -159,7 +163,9 @@ jobs:
       - name: Rename APKs
         run: |
           APK_DIR="crates/keychainpgp-ui/gen/android/app/build/outputs/apk"
-          VERSION="${GITHUB_REF_NAME#v}"
+          # The manifest version, not the ref name: a rehearsal runs on a branch,
+          # and a branch name can contain characters a file name cannot.
+          VERSION=$(node -p "require('./crates/keychainpgp-ui/tauri.conf.json').version")
           for abi_dir in "$APK_DIR"/*/release; do
             abi=$(basename "$(dirname "$abi_dir")")
             for apk in "$abi_dir"/*.apk; do
